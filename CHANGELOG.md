@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## v1.8.0
 
 * KSM-1048 - Fixed `GetFolders()` failing with "app key is missing from the storage" when called as the first method on a freshly bound application. `GetFolders()` now processes `encryptedAppKey` from the server binding response the same way `GetSecrets()` does.
 * KSM-1870 - Raised the minimum supported Go version from 1.16 to 1.26. Every `go.mod` now declares `go 1.26`, and CI builds and tests against Go 1.26.x and 1.27.x. Go 1.16 through 1.25 are no longer supported. The module path is unchanged.
+* KSM-1850 - Fixed `CreateFolder()` writing AES-GCM for a subfolder in a classic shared folder. It now wraps the folder key and encrypts the folder data with AES-CBC again (64-byte wrapped key), so Go SDK 1.7.0 and Keeper Commander can read the new subfolder.
 * KSM-881 - Added automatic throttle retry with exponential backoff. On HTTP 403 `{"error":"throttled"}`, PostQuery now retries up to 5 times with exponentially increasing delays (11s, 22s, 44s, 88s, 176s) plus 0–25% jitter (one-sided, so the delay always meets or exceeds the floor), honoring `retry_after` from the response when present; returns the new sentinel `ErrThrottled` (checkable via `errors.Is`) once retries are exhausted. Existing key-rotation retry behavior is unchanged.
 
 ## v1.7.0
