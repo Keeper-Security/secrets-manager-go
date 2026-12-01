@@ -1101,9 +1101,9 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 			var folderNameJson []byte
 			var decryptErr error
 			if useGcm {
-				folderNameJson, decryptErr = Decrypt(UrlSafeStrToBytes(val), folderKey)
+				folderNameJson, decryptErr = Decrypt(decodeBase64NoLog(val), folderKey)
 			} else {
-				folderNameJson, decryptErr = DecryptAesCbc(UrlSafeStrToBytes(val), folderKey)
+				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
 			if decryptErr == nil {
 				folderName := struct {
@@ -1112,11 +1112,12 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				if err := json.Unmarshal(folderNameJson, &folderName); err == nil {
 					folder.Name = folderName.Name
 				} else {
-					klog.Error("error parsing folder name for " + folder.FolderUid + ": " + err.Error())
+					// A JSON syntax error quotes a byte of the decrypted text, so it is not logged.
+					klog.Error("error parsing folder name for " + folder.FolderUid)
 					return nil
 				}
 			} else {
-				klog.Error("error decrypting folder name for " + folder.FolderUid + ": " + decryptErr.Error())
+				klog.Error("error decrypting folder name for " + folder.FolderUid)
 				return nil
 			}
 		}
