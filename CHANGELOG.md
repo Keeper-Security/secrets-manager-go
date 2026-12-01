@@ -9,6 +9,7 @@
 * KSM-1891 - Fixed `UpdateFolder()` erasing the folder data other than the name, for example the folder color. A rename now keeps every other field and writes the data with the cipher the folder already uses. If a folder has no complete data, the call reads the folders again, and returns an error without sending an update when the data is still missing. `KeeperFolder` has a new `Data` field.
 * KSM-881 - Added automatic throttle retry with exponential backoff. On HTTP 403 `{"error":"throttled"}`, PostQuery now retries up to 5 times with exponentially increasing delays (11s, 22s, 44s, 88s, 176s) plus 0–25% jitter (one-sided, so the delay always meets or exceeds the floor), honoring `retry_after` from the response when present; returns the new sentinel `ErrThrottled` (checkable via `errors.Is`) once retries are exhausted. Existing key-rotation retry behavior is unchanged.
 * KSM-1276 - Fixed an invalid `ProxyUrl` being ignored, which sent the request directly instead of through the proxy. The SDK now returns an error and sends no request when `ProxyUrl` cannot be parsed or has no host. The error does not include the proxy URL, so a proxy password is not written to logs.
+* KSM-1076 - Added `DbConnectionMethod` to `PamSettingsConnection`. Before this, a `pamDatabase` record's `pamSettings.connection.dbConnectionMethod` was rejected by the strict record decoder and dropped by the lenient one.
 
 ## v1.7.0
 
