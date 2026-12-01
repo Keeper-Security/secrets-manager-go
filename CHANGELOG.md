@@ -10,6 +10,7 @@
 * KSM-881 - Added automatic throttle retry with exponential backoff. On HTTP 403 `{"error":"throttled"}`, PostQuery now retries up to 5 times with exponentially increasing delays (11s, 22s, 44s, 88s, 176s) plus 0–25% jitter (one-sided, so the delay always meets or exceeds the floor), honoring `retry_after` from the response when present; returns the new sentinel `ErrThrottled` (checkable via `errors.Is`) once retries are exhausted. Existing key-rotation retry behavior is unchanged.
 * KSM-1276 - Fixed an invalid `ProxyUrl` being ignored, which sent the request directly instead of through the proxy. The SDK now returns an error and sends no request when `ProxyUrl` cannot be parsed or has no host. The error does not include the proxy URL, so a proxy password is not written to logs.
 * KSM-1076 - Added `DbConnectionMethod` to `PamSettingsConnection`. Before this, a `pamDatabase` record's `pamSettings.connection.dbConnectionMethod` was rejected by the strict record decoder and dropped by the lenient one.
+* KSM-1064 - `GetFolders()` now reads subfolders whose folder key is wrapped with AES-GCM (60 bytes) as well as AES-CBC (64 bytes), choosing the cipher by key length. `UpdateFolder()` writes the new folder name with the cipher the folder already uses. Previously a vault that held an AES-GCM subfolder could make `GetFolders()` panic.
 
 ## v1.7.0
 
