@@ -934,7 +934,11 @@ func (c *SecretsManager) PostFunction(
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, verifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, verifySslCerts)
+		if err != nil {
+			return NewKsmHttpResponse(0, nil, nil), err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -1589,7 +1593,11 @@ func (c *SecretsManager) fileUpload(url, parameters string, successStatusCode in
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, c.VerifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, c.VerifySslCerts)
+		if err != nil {
+			return err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -2668,14 +2676,17 @@ func getRawFieldValue(field map[string]interface{}) []interface{} {
 	return nil
 }
 
-func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
+// getTransport fails closed on an unusable explicit proxy URL. url.Parse returns a nil URL on error,
+// and http.ProxyURL(nil) means "no proxy", so continuing would send the request direct and bypass the
+// egress control the operator set. Do not echo the URL or the url.Parse error: both carry the password.
+func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error) {
 	var transport *http.Transport
 
 	// If proxyUrl is provided, parse it and set Proxy
 	if proxyUrl != "" {
 		proxyURL, err := url.Parse(proxyUrl)
-		if err != nil {
-			klog.Error(fmt.Sprintf("Error parsing proxy URL: %s", err.Error()))
+		if err != nil || proxyURL.Host == "" {
+			return nil, fmt.Errorf("invalid proxy URL: expected the form scheme://[user:password@]host:port")
 		}
 		transport = &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
@@ -2694,5 +2705,5 @@ func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
-	return transport
+	return transport, nil
 }
