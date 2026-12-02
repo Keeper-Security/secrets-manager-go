@@ -4,7 +4,7 @@ name: Scan-Go-Vulnerabilities
 # vulnerability solely when the binary can actually reach the affected symbol. That makes
 # its output triaged on arrival, unlike a Dependabot manifest diff.
 #
-# The scan runs on the newest supported Go release rather than the 1.16 floor in
+# The scan runs on the newest supported Go release rather than the floor in
 # core/go.mod. Standard library findings depend on the toolchain doing the building, and a
 # scan on an end-of-life toolchain reports every stdlib defect fixed since, which says
 # nothing about this SDK's own code.
