@@ -16,7 +16,7 @@ name: Scan-Go-Vulnerabilities
 
 on:
   pull_request:
-    branches: [ master ]
+    branches: [ master, 'release/**' ]
     paths:
       - 'core/**'
       - 'test/**'
