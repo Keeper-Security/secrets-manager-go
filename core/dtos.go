@@ -1712,7 +1712,7 @@ func AddFileResponseFromJson(jsonData string) (*AddFileResponse, error) {
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing AddFileResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing AddFileResponse from JSON: %v", err)
 	}
 }
 
@@ -1733,7 +1733,7 @@ func DeleteSecretsResponseFromJson(jsonData string) (*DeleteSecretsResponse, err
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing DeleteSecretsResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing DeleteSecretsResponse from JSON: %v", err)
 	}
 }
 
@@ -1754,6 +1754,6 @@ func DeleteFoldersResponseFromJson(jsonData string) (*DeleteFoldersResponse, err
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing DeleteFoldersResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing DeleteFoldersResponse from JSON: %v", err)
 	}
 }

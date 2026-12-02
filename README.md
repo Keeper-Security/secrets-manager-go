@@ -18,7 +18,7 @@ This library provides interface to Keeper Secrets Manager and can be used to acc
 - Regional token support (`US:`, `EU:`, `AU:`, `GOV:`, `JP:`, `CA:`)
 - Pluggable caching via the `ICache` interface
 - No external dependencies (Go standard library only)
-- Requires Go 1.16+
+- Requires Go 1.26+
 
 ## Obtain a One-Time Access Token
 Keeper Secrets Manager authenticates your API requests using advanced encryption that uses locally stored private key, device id and client id.
