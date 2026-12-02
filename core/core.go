@@ -1077,7 +1077,10 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 		parentFolderUid := ""
 		parentFolderParentUid := ""
 		for _, f := range responseFolders {
-			fmap := f.(map[string]interface{})
+			fmap, ok := f.(map[string]interface{})
+			if !ok {
+				continue
+			}
 			if iUid, found := fmap["folderUid"]; found && iUid != nil {
 				if fuid, ok := iUid.(string); ok && fuid == parent {
 					parentFolderUid = fuid
@@ -1125,7 +1128,11 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 		if len(clientKey) == 0 {
 			return nil, errors.New("client key is missing from the storage")
 		}
-		encryptedMasterKey := UrlSafeStrToBytes(encryptedAppKey.(string))
+		encryptedAppKeyText, ok := encryptedAppKey.(string)
+		if !ok {
+			return nil, errors.New("encryptedAppKey in the server response is not text")
+		}
+		encryptedMasterKey := UrlSafeStrToBytes(encryptedAppKeyText)
 		if appKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
 			if cfg := c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey)); len(cfg) < 1 {
 				klog.Error("failed to set the application key")
@@ -1151,42 +1158,63 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
 		if siFolders, ok := foldersResp.([]interface{}); ok {
 			for _, f := range siFolders {
-				fkey := []byte{}
-				useGcm := false
-				fmap := f.(map[string]interface{})
-				if iParent, found := fmap["parent"]; found && iParent != nil {
-					if parent, ok := iParent.(string); ok && parent != "" {
-						sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
-						sKey := fmap["folderKey"].(string)
-						folderKeyBytes := UrlSafeStrToBytes(sKey)
-						// GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key +
-						// 16-byte tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte
-						// padded ciphertext) - always unambiguous, mirrors the dispatch already
-						// landed in the other KSM SDKs (KSM-1043/1058/1061/1062/1063).
-						if len(folderKeyBytes) == 60 {
-							if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+				func() {
+					fmap, ok := f.(map[string]interface{})
+					if !ok {
+						klog.Error("Folder skipped: the entry is not an object")
+						return
+					}
+					folderUid, _ := fmap["folderUid"].(string)
+					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
+					skip := func(reason string) {
+						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
+					}
+					defer func() {
+						if r := recover(); r != nil {
+							skip("an error while decrypting the folder")
+						}
+					}()
+
+					sKey, ok := fmap["folderKey"].(string)
+					if !ok {
+						skip("the folder key is missing or is not text")
+						return
+					}
+					fkey := []byte{}
+					useGcm := false
+					if iParent, found := fmap["parent"]; found && iParent != nil {
+						if parent, ok := iParent.(string); ok && parent != "" {
+							sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
+							folderKeyBytes := UrlSafeStrToBytes(sKey)
+							// GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key +
+							// 16-byte tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte
+							// padded ciphertext) - always unambiguous, mirrors the dispatch already
+							// landed in the other KSM SDKs (KSM-1043/1058/1061/1062/1063).
+							if len(folderKeyBytes) == 60 {
+								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+									fkey = folderKey
+									useGcm = true
+								}
+							} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
 								fkey = folderKey
-								useGcm = true
 							}
-						} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
+						}
+					} else {
+						// no parent - use appKey to decrypt
+						if folderKey, err := Decrypt(UrlSafeStrToBytes(sKey), appKey); err == nil {
 							fkey = folderKey
 						}
 					}
-				} else {
-					// no parent - use appKey to decrypt
-					sKey := fmap["folderKey"].(string)
-					if folderKey, err := Decrypt(UrlSafeStrToBytes(sKey), appKey); err == nil {
-						fkey = folderKey
+					if len(fkey) == 0 {
+						skip("the folder key failed to decrypt")
+						return
 					}
-				}
-				if len(fkey) == 0 {
-					klog.Error("failed to decrypt the folder key")
-				}
 
-				folder := NewKeeperFolder(fmap, fkey, useGcm)
-				if folder != nil {
-					folders = append(folders, folder)
-				}
+					folder := NewKeeperFolder(fmap, fkey, useGcm)
+					if folder != nil {
+						folders = append(folders, folder)
+					}
+				}()
 			}
 		} else {
 			klog.Error("folder JSON is in incorrect format")
