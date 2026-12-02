@@ -1,8 +1,23 @@
 name: Test-Go
 
 on:
+  # Runs on the merge result, so it gates a change before it lands on a release branch as
+  # well as on master. Deliberately not also on push to release/**, which would only re-test
+  # a commit this pull_request run already tested.
   pull_request:
     branches: [ master, 'release/**' ]
+    paths:
+      - 'core/**'
+      - 'test/**'
+      - '.github/workflows/test.go.yml'
+
+  # master only: catches a direct push that bypassed a PR.
+  push:
+    branches: [ master ]
+    paths:
+      - 'core/**'
+      - 'test/**'
+      - '.github/workflows/test.go.yml'
 
   workflow_dispatch:
 
