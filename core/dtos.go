@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"crypto/aes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1086,6 +1087,26 @@ type KeeperFolder struct {
 	Data map[string]interface{}
 }
 
+// decryptRootFolderData reads the data of a folder that has no parent. An NSF root is AES-GCM, and the
+// server may send it zero-padded to the size of its database column. A GCM tag can also end in 0x00,
+// so trimming the zero bytes can cut into the real value. The tag check passes only at the exact
+// length, so try each length from the trimmed value up to the full value. Do not pick the cipher
+// from the length of the data: a classic root is AES-CBC and can end in a zero byte, so it is read
+// as CBC, from the full value, when no GCM length authenticates.
+func decryptRootFolderData(data, key []byte) (plain []byte, useGcm bool, err error) {
+	for n := len(bytes.TrimRight(data, "\x00")); n <= len(data); n++ {
+		if plain, err = Decrypt(data[:n], key); err == nil {
+			return plain, true, nil
+		}
+	}
+	// CBC needs an IV and whole blocks. Any other length is unreadable, and CryptBlocks panics on it.
+	if len(data) <= AesCbcNonceSize || (len(data)-AesCbcNonceSize)%aes.BlockSize != 0 {
+		return nil, false, errors.New("folder data is not AES-GCM or AES-CBC")
+	}
+	plain, err = DecryptAesCbc(data, key)
+	return plain, false, err
+}
+
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
 	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
 	if key, found := folderMap["folderUid"]; found {
@@ -1100,12 +1121,12 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 	}
 	if key, found := folderMap["data"]; found {
 		if val, ok := key.(string); ok {
-			// Root folders keep the existing CBC path (useGcm is always false there) -
-			// all current NSF roots have CBC-encrypted data.
 			var folderNameJson []byte
 			var decryptErr error
 			if useGcm {
 				folderNameJson, decryptErr = Decrypt(decodeBase64NoLog(val), folderKey)
+			} else if folder.ParentUid == "" {
+				folderNameJson, folder.UseGcm, decryptErr = decryptRootFolderData(decodeBase64NoLog(val), folderKey)
 			} else {
 				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
@@ -1116,6 +1137,10 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				decoder.UseNumber()
 				var data map[string]interface{}
 				if err := decoder.Decode(&data); err != nil {
+					if folder.ParentUid == "" && folder.UseGcm && !useGcm {
+						// The GCM tag passed, so this is a real NSF root whose data is not a name. Keep it, unnamed.
+						return &folder
+					}
 					// A JSON syntax error quotes a byte of the decrypted text, so it is not logged.
 					klog.Error("error parsing folder name for " + folder.FolderUid)
 					return nil
