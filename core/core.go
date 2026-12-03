@@ -750,16 +750,26 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 	return &payload, nil
 }
 
-func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte, useGcm bool) (res *UpdateFolderPayload, err error) {
+// prepareUpdateFolderPayload writes folderData back with only the name replaced. The web vault keeps
+// more than the name there (the color), so a name-only write would erase it. Do not build the data
+// from the name alone, and do not log or return it in an error: it is folder metadata.
+func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte, useGcm bool, folderData map[string]interface{}) (res *UpdateFolderPayload, err error) {
 	payload := UpdateFolderPayload{
 		ClientVersion: keeperSecretsManagerClientId,
 		ClientId:      c.Config.Get(KEY_CLIENT_ID),
 		FolderUid:     folderUid,
 	}
 
-	keeperFolderName := map[string]interface{}{"name": folderName}
-	folderDataJson := DictToJson(keeperFolderName)
-	folderDataBytes := []byte(folderDataJson)
+	// Copy so the caller's folder object keeps its own data.
+	keeperFolderData := make(map[string]interface{}, len(folderData)+1)
+	for key, value := range folderData {
+		keeperFolderData[key] = value
+	}
+	keeperFolderData["name"] = folderName
+	folderDataBytes, err := json.Marshal(keeperFolderData)
+	if err != nil {
+		return nil, fmt.Errorf("unable to update folder - folder data for %s cannot be serialized", folderUid)
+	}
 	// Use the same cipher the folder was created with (KSM-1064)
 	var encryptErr error
 	var encryptedFolderData []byte
@@ -1805,6 +1815,15 @@ func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName st
 	return payload.FolderUid, nil
 }
 
+func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
+	for _, fldr := range folders {
+		if fldr != nil && fldr.FolderUid == folderUid && len(fldr.FolderKey) > 0 {
+			return fldr, nil
+		}
+	}
+	return nil, errors.New("Unable to update folder - folder key for " + folderUid + " not found")
+}
+
 // UpdateFolder changes the folder metadata - currently folder name only
 // folders == nil will force downloading all folders metadata with every request
 func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*KeeperFolder) (err error) {
@@ -1814,21 +1833,26 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 		}
 	}
 
-	folderKey := []byte{}
-	useGcm := false
-	for _, fldr := range folders {
-		if fldr.FolderUid == folderUid {
-			folderKey = fldr.FolderKey
-			useGcm = fldr.UseGcm
-			break
+	folder, err := findFolderToUpdate(folders, folderUid)
+	if err != nil {
+		return err
+	}
+
+	// A supplied list can hold folders built by the caller, with no data. Read the folders once
+	// more and take the key, cipher and data from the result, so the rename cannot erase fields.
+	if folder.Data == nil {
+		if folders, err = c.GetFolders(); err != nil {
+			return err
+		}
+		if folder, err = findFolderToUpdate(folders, folderUid); err != nil {
+			return err
+		}
+		if folder.Data == nil {
+			return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 		}
 	}
 
-	if len(folderKey) == 0 {
-		return errors.New("Unable to update folder - folder key for " + folderUid + " not found")
-	}
-
-	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folderKey, useGcm)
+	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, folder.Data)
 	if err != nil {
 		return err
 	}

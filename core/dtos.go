@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1080,6 +1081,9 @@ type KeeperFolder struct {
 	ParentUid string
 	Name      string
 	UseGcm    bool
+	// Data is the complete decrypted folder data. It is nil for a folder built by the caller
+	// and for a folder whose data the server did not return.
+	Data map[string]interface{}
 }
 
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
@@ -1106,15 +1110,24 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				folderNameJson, decryptErr = DecryptAesCbc(UrlSafeStrToBytes(val), folderKey)
 			}
 			if decryptErr == nil {
-				folderName := struct {
-					Name string `json:"name"`
-				}{}
-				if err := json.Unmarshal(folderNameJson, &folderName); err == nil {
-					folder.Name = folderName.Name
-				} else {
+				// UseNumber keeps numbers as written, so a rename that writes this data back
+				// does not round a 64-bit integer through float64.
+				decoder := json.NewDecoder(bytes.NewReader(folderNameJson))
+				decoder.UseNumber()
+				var data map[string]interface{}
+				if err := decoder.Decode(&data); err != nil {
 					klog.Error("error parsing folder name for " + folder.FolderUid + ": " + err.Error())
 					return nil
 				}
+				if rawName, found := data["name"]; found && rawName != nil {
+					name, isString := rawName.(string)
+					if !isString {
+						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
+						return nil
+					}
+					folder.Name = name
+				}
+				folder.Data = data
 			} else {
 				klog.Error("error decrypting folder name for " + folder.FolderUid + ": " + decryptErr.Error())
 				return nil
