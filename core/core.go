@@ -729,10 +729,11 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 		return nil, fmt.Errorf("unable to update folder - client Id is missing from the configuration")
 	}
 
-	// Drive (NSF) folders require AES-GCM for both the folder key wrap and folder data
-	// (KSM-1064); CBC produces "invalid sharedFolderKey" against NSF-enabled endpoints.
+	// Classic subfolders stay AES-CBC (64-byte wrapped key) until CBC is retired. Do not switch
+	// this to AES-GCM: clients that read a 60-byte key under a classic parent as an NSF key,
+	// including Go 1.7.0 and Commander, cannot open the folder.
 	folderKey, _ := GetRandomBytes(32)
-	if encryptedFolderKey, err := EncryptAesGcm(folderKey, sharedFolderKey); err == nil {
+	if encryptedFolderKey, err := EncryptAesCbc(folderKey, sharedFolderKey); err == nil {
 		payload.SharedFolderKey = BytesToUrlSafeStr(encryptedFolderKey)
 	} else {
 		return nil, err
@@ -741,7 +742,7 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 	keeperFolderName := map[string]interface{}{"name": folderName}
 	folderDataJson := DictToJson(keeperFolderName)
 	folderDataBytes := []byte(folderDataJson)
-	if encryptedFolderData, err := EncryptAesGcm(folderDataBytes, folderKey); err == nil {
+	if encryptedFolderData, err := EncryptAesCbc(folderDataBytes, folderKey); err == nil {
 		payload.Data = BytesToUrlSafeStr(encryptedFolderData)
 	} else {
 		return nil, err

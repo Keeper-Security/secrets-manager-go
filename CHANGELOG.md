@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.8.0
 
 * KSM-1048 - Fixed `GetFolders()` failing with "app key is missing from the storage" when called as the first method on a freshly bound application. `GetFolders()` now processes `encryptedAppKey` from the server binding response the same way `GetSecrets()` does.
 * KSM-1870 - Raised the minimum supported Go version from 1.16 to 1.26. Every `go.mod` now declares `go 1.26`, and CI builds and tests against Go 1.26.x and 1.27.x. Go 1.16 through 1.25 are no longer supported. The module path is unchanged.
