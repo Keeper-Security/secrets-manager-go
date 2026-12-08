@@ -10,7 +10,10 @@ import (
 // transport's Proxy field is non-nil so HTTPS_PROXY/HTTP_PROXY env vars are
 // honored (KSM-912). Before the fix, &http.Transport{} left Proxy nil.
 func TestGetTransportEnvProxyFieldSet(t *testing.T) {
-	tr := getTransport("", true)
+	tr, err := getTransport("", true)
+	if err != nil {
+		t.Fatalf("getTransport returned error: %v", err)
+	}
 	if tr.Proxy == nil {
 		t.Fatal("transport.Proxy is nil when ProxyUrl is empty; HTTPS_PROXY/HTTP_PROXY env vars will be silently ignored (KSM-912)")
 	}
@@ -20,7 +23,10 @@ func TestGetTransportEnvProxyFieldSet(t *testing.T) {
 // into the transport and returns the expected proxy for outbound requests.
 func TestGetTransportExplicitProxyUrl(t *testing.T) {
 	const proxyAddr = "http://explicit.proxy.com:9999"
-	tr := getTransport(proxyAddr, true)
+	tr, err := getTransport(proxyAddr, true)
+	if err != nil {
+		t.Fatalf("getTransport returned error: %v", err)
+	}
 
 	req, _ := http.NewRequest("GET", "https://keepersecurity.com", nil)
 	got, err := tr.Proxy(req)

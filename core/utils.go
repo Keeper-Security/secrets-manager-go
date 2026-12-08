@@ -64,6 +64,9 @@ func BytesToUrlSafeStr(data []byte) string {
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
+// UrlSafeStrToBytes decodes base64 text in either alphabet and returns nil on error. Most callers
+// pass a key, a token or ciphertext, so the log line must never hold the text. The decode error
+// holds only a byte position. Do not add the text back to the message.
 func UrlSafeStrToBytes(text string) []byte {
 	text = strings.TrimRight(text, "=")
 	// fix non URL Safe strings
@@ -71,11 +74,24 @@ func UrlSafeStrToBytes(text string) []byte {
 	text = strings.ReplaceAll(text, "/", "_")
 
 	if result, err := base64.RawURLEncoding.DecodeString(text); err != nil {
-		klog.Error("error converting base64 URL safe string to bytes - text: '" + text + "' - " + err.Error())
+		klog.Error("error converting base64 URL safe string to bytes - " + err.Error())
 		return nil
 	} else {
 		return result
 	}
+}
+
+// decodeBase64NoLog is UrlSafeStrToBytes without the log line. The folder paths use it because the
+// caller logs its own message that names the folder.
+func decodeBase64NoLog(text string) []byte {
+	text = strings.TrimRight(text, "=")
+	text = strings.ReplaceAll(text, "+", "-")
+	text = strings.ReplaceAll(text, "/", "_")
+	result, err := base64.RawURLEncoding.DecodeString(text)
+	if err != nil {
+		return nil
+	}
+	return result
 }
 
 // UrlSafeStrToBytesSafe decodes base64 text to bytes, returns empty byte slice on error
