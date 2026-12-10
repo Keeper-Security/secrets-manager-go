@@ -873,11 +873,12 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 			break
 		}
 
-		// Throttle retry with exponential backoff + jitter (KSM-876 / KSM-881). Detected before
-		// HandleHttpError so the existing key-rotation retry path is left untouched. Gated on the
-		// 403 status so a non-403 response (e.g. 500/502) that happens to carry a
+		// Throttle retry with exponential backoff + jitter. Detected before HandleHttpError so the
+		// existing key-rotation retry path is left untouched. The backend answers 429; 403 stays
+		// accepted because a second rate limiter may still use it. Do not narrow this to one status.
+		// Gated on the status so a response with any other status (e.g. 500/502) that carries a
 		// {"error":"throttled"} body is not mistaken for a throttle and retried.
-		if ksmRs.StatusCode == 403 {
+		if ksmRs.StatusCode == 429 || ksmRs.StatusCode == 403 {
 			if retryAfter, throttled := parseThrottle(ksmRs.Data); throttled {
 				if throttleAttempt >= maxThrottleRetries {
 					klog.Error(fmt.Sprintf("Request throttled; exhausted %d retries", maxThrottleRetries))
