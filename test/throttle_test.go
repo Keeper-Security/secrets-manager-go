@@ -60,6 +60,23 @@ func TestThrottleRetryThenSuccess(t *testing.T) {
 	}
 }
 
+func TestThrottleRetryOn429ThenSuccess(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm := newThrottleSM()
+	delays := captureThrottleSleeps()
+
+	MockResponseQueue.AddMockResponse(NewMockResponse([]byte(`{"error":"throttled","message":"throttled"}`), 429, nil))
+	MockResponseQueue.AddMockResponse(recordResponse())
+
+	records, err := sm.GetSecrets(nil)
+	if err != nil || len(records) != 1 {
+		t.Fatalf("want 1 record, got %d (err %v)", len(records), err)
+	}
+	if len(*delays) != 1 {
+		t.Errorf("want 1 sleep, got %d", len(*delays))
+	}
+}
+
 func TestThrottleMultipleThenSuccess(t *testing.T) {
 	defer ResetMockResponseQueue()
 	sm := newThrottleSM()

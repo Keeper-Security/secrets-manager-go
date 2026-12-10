@@ -6,7 +6,7 @@ import (
 )
 
 // ErrThrottled is returned (wrapped) by PostQuery when the Keeper backend throttles requests
-// (HTTP 403 {"error":"throttled"}) and the SDK has exhausted its automatic retries
+// (HTTP 429, or HTTP 403, with {"error":"throttled"}) and the SDK has exhausted its automatic retries
 // (maxThrottleRetries). Callers can detect it with errors.Is(err, ErrThrottled).
 var ErrThrottled = errors.New("request throttled by Keeper backend: retries exhausted")
 
