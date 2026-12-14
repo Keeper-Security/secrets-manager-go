@@ -1186,7 +1186,11 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, justBound bool, err error) {
+// fetchAndDecryptFolders reads get_folders. If parents is not nil, it receives one entry for each
+// folder entry of the response, also for a folder the SDK cannot decrypt, with the parent UID or an
+// empty string. The server sends a parent only for a subfolder of a shared folder. A folder with two
+// different parents gets an empty string, so no delete can reach it.
+func (c *SecretsManager) fetchAndDecryptFolders(parents map[string]string) (folders []*KeeperFolder, justBound bool, err error) {
 	folders = []*KeeperFolder{}
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
@@ -1245,6 +1249,13 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, just
 						return
 					}
 					folderUid, _ := fmap["folderUid"].(string)
+					if parents != nil && folderUid != "" {
+						parent, _ := fmap["parent"].(string)
+						if seen, repeated := parents[folderUid]; repeated && seen != parent {
+							parent = ""
+						}
+						parents[folderUid] = parent
+					}
 					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
 					skip := func(reason string) {
 						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
@@ -1549,14 +1560,14 @@ func IncludeNsf() GetFoldersOption {
 }
 
 func (c *SecretsManager) GetFolders(opts ...GetFoldersOption) ([]*KeeperFolder, error) {
-	folders, justBound, err := c.fetchAndDecryptFolders()
+	folders, justBound, err := c.fetchAndDecryptFolders(nil)
 	if err != nil {
 		return nil, err
 	}
 	// The server finishes a bind only when the client sends one more request without its public
 	// key. Without it, a write right after a first GetFolders call is refused.
 	if justBound {
-		folders, _, err = c.fetchAndDecryptFolders()
+		folders, _, err = c.fetchAndDecryptFolders(nil)
 	}
 	if err != nil {
 		return nil, err
@@ -2181,6 +2192,33 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 	return err
 }
 
+// splitDeleteTargets decides which folder UIDs DeleteFolder may send to the server. It returns the
+// sendable UIDs in the caller's order and a local status for each other UID.
+//
+// Decision log: the SDK cannot tell an NSF folder from a classic folder, so it sends only a UID that
+// get_folders lists with a parent, which is a subfolder of a shared folder. A listed folder without
+// a parent is a shared folder or an NSF folder, and an unlisted UID is unknown or NSF, because
+// get_folders does not list NSF folders. Both get the status the server gives for a shared or an
+// unknown folder, so a caller sees no new result code. The backend is adding a field that marks a
+// folder as NSF. When it ships, replace only this function with a check on that field. Do not widen
+// the filter to "send everything the SDK cannot prove is NSF": the server would then delete an NSF
+// folder that the SDK has no way to refuse.
+func splitDeleteTargets(folderUids []string, parents map[string]string) (allowed []string, local map[string]string) {
+	local = map[string]string{}
+	for _, uid := range folderUids {
+		if parents[uid] != "" {
+			allowed = append(allowed, uid)
+			continue
+		}
+		if _, listed := parents[uid]; listed {
+			local[uid] = "access_denied: Folder [" + uid + "] is a shared folder and cannot be deleted"
+		} else {
+			local[uid] = "doesnt_exist: Folder [" + uid + "] is either not associated with this device, has already been deleted, or doesn't exist"
+		}
+	}
+	return allowed, local
+}
+
 // DeleteFolder removes the selected folders.
 // Use forceDeletion flag to remove non-empty folders
 // Note! When using forceDeletion avoid sending parent with its children folder UIDs.
@@ -2188,11 +2226,37 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 // There's no guarantee that list will always be processed in FIFO order.
 // Note! Any folders UIDs missing from the vault or not shared to the KSM Application
 // will not result in error.
+//
+// The SDK deletes only a subfolder of a shared folder. It reads get_folders first and sends only
+// the UIDs that the response lists with a parent. For any other UID it sends nothing and returns
+// the status that the server gives for a shared folder or for an unknown folder. If the read fails,
+// DeleteFolder returns the error and deletes nothing.
 func (c *SecretsManager) DeleteFolder(folderUids []string, forceDeletion bool) (statuses map[string]string, err error) {
 	statuses = map[string]string{}
 	if len(folderUids) == 0 {
 		return statuses, nil
 	}
+
+	parents := map[string]string{}
+	_, justBound, err := c.fetchAndDecryptFolders(parents)
+	if err != nil {
+		return statuses, err
+	}
+	if justBound {
+		// As in GetFolders: the server finishes a bind on the next read without the public key.
+		parents = map[string]string{}
+		if _, _, err = c.fetchAndDecryptFolders(parents); err != nil {
+			return statuses, err
+		}
+	}
+	allowed, local := splitDeleteTargets(folderUids, parents)
+	for uid, status := range local {
+		statuses[uid] = status
+	}
+	if len(allowed) == 0 {
+		return statuses, nil
+	}
+	folderUids = allowed
 
 	payload, err := c.prepareDeleteFolderPayload(folderUids, forceDeletion)
 	if err != nil {

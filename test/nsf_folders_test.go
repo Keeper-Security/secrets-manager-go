@@ -20,10 +20,38 @@ type driveServer struct {
 	secretResponse []byte
 	getSecrets     []map[string]interface{} // decrypted get_secret payloads
 	creates        []map[string]interface{} // decrypted create_secret payloads
+	deletes        []map[string]interface{} // decrypted delete_folder payloads
 }
 
 func (s *driveServer) RoundTrip(req *http.Request) (*http.Response, error) {
 	endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+	if endpoint == "delete_folder" {
+		key := (*Ctx).TransmissionKey.Key
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := ksm.Decrypt(raw, key)
+		if err != nil {
+			return nil, err
+		}
+		var payload map[string]interface{}
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			return nil, err
+		}
+		s.deletes = append(s.deletes, payload)
+		results := []interface{}{}
+		uids, _ := payload["folderUids"].([]interface{})
+		for _, uid := range uids {
+			results = append(results, map[string]interface{}{"folderUid": uid, "responseCode": "ok", "errorMessage": ""})
+		}
+		resp, _ := json.Marshal(map[string]interface{}{"folders": results})
+		body, err := ksm.EncryptAesGcm(resp, key)
+		if err != nil {
+			return nil, err
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(body)), Request: req}, nil
+	}
 	if endpoint == "create_secret" {
 		raw, err := io.ReadAll(req.Body)
 		if err != nil {
