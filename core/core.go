@@ -2086,6 +2086,19 @@ func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName st
 		}
 	}
 
+	// A folder that the server creates in an NSF folder is not shared to the application, so refuse
+	// before any write request. Only a folder list that marks NSF folders can trigger this, such as
+	// the result of GetFolders(IncludeNsf()): GetFolders() alone marks none.
+	targetUid := createOptions.SubFolderUid
+	if targetUid == "" {
+		targetUid = createOptions.FolderUid
+	}
+	for _, fldr := range folders {
+		if fldr != nil && fldr.IsDrive && (fldr.FolderUid == createOptions.FolderUid || fldr.FolderUid == targetUid) {
+			return "", errors.New(createFolderRefused)
+		}
+	}
+
 	folderKey := []byte{}
 	for _, fldr := range folders {
 		if fldr.FolderUid == createOptions.FolderUid {
@@ -2110,7 +2123,19 @@ func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName st
 	return payload.FolderUid, nil
 }
 
+// The SDK writes classic folders only. The refusal text names no UID, name or key.
+const (
+	createFolderRefused = "Unable to create folder - the SDK cannot create a folder in an NSF (Keeper Drive) folder."
+	updateFolderRefused = "Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder."
+)
+
 func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
+	// The refusal comes first, so an NSF folder without data is refused and not reported as incomplete.
+	for _, fldr := range folders {
+		if fldr != nil && fldr.FolderUid == folderUid && fldr.IsDrive {
+			return nil, errors.New(updateFolderRefused)
+		}
+	}
 	for _, fldr := range folders {
 		if fldr != nil && fldr.FolderUid == folderUid && len(fldr.FolderKey) > 0 {
 			return fldr, nil
