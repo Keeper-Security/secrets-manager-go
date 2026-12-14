@@ -19,10 +19,27 @@ type driveServer struct {
 	*folderServer
 	secretResponse []byte
 	getSecrets     []map[string]interface{} // decrypted get_secret payloads
+	creates        []map[string]interface{} // decrypted create_secret payloads
 }
 
 func (s *driveServer) RoundTrip(req *http.Request) (*http.Response, error) {
 	endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+	if endpoint == "create_secret" {
+		raw, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
+		plain, err := ksm.Decrypt(raw, (*Ctx).TransmissionKey.Key)
+		if err != nil {
+			return nil, err
+		}
+		var payload map[string]interface{}
+		if err := json.Unmarshal(plain, &payload); err != nil {
+			return nil, err
+		}
+		s.creates = append(s.creates, payload)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(bytes.NewReader(nil)), Request: req}, nil
+	}
 	if endpoint != "get_secret" {
 		return s.folderServer.RoundTrip(req)
 	}
