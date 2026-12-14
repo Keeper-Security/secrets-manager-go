@@ -1482,7 +1482,19 @@ func (c *SecretsManager) GetSecretsWithOptions(queryOptions QueryOptions) (recor
 	return resp.Records, rerr
 }
 
-func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
+// GetFoldersOption changes what GetFolders returns.
+type GetFoldersOption func(*getFoldersOptions)
+
+type getFoldersOptions struct {
+	includeNsf bool
+}
+
+// IncludeNsf makes GetFolders also return the NSF (Keeper Drive) folders of the application.
+func IncludeNsf() GetFoldersOption {
+	return func(o *getFoldersOptions) { o.includeNsf = true }
+}
+
+func (c *SecretsManager) GetFolders(opts ...GetFoldersOption) ([]*KeeperFolder, error) {
 	folders, justBound, err := c.fetchAndDecryptFolders()
 	if err != nil {
 		return nil, err
@@ -1492,7 +1504,63 @@ func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
 	if justBound {
 		folders, _, err = c.fetchAndDecryptFolders()
 	}
-	return folders, err
+	if err != nil {
+		return nil, err
+	}
+	var options getFoldersOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if options.includeNsf {
+		// get_folders does not list NSF folders. Only a get_secret response marks them, and
+		// that request downloads every record the application can access.
+		resp, err := c.fetchAndDecryptSecrets(QueryOptions{})
+		if err != nil {
+			return nil, err
+		}
+		folders = mergeDriveFolders(folders, resp.Folders)
+	}
+	return folders, nil
+}
+
+// mergeDriveFolders adds the NSF folders of a get_secret response to folders. A UID that both lists
+// carry keeps the NSF copy, because only that copy has IsDrive. The later NSF entry of a repeated
+// UID wins and the first position stays.
+func mergeDriveFolders(folders []*KeeperFolder, responseFolders []*Folder) []*KeeperFolder {
+	driveFolders := []*KeeperFolder{}
+	position := map[string]int{}
+	for _, rf := range responseFolders {
+		if !rf.IsDrive {
+			continue
+		}
+		kf := &KeeperFolder{FolderKey: rf.key, FolderUid: rf.uid, UseGcm: true, IsDrive: true}
+		// An NSF name is optional. A folder whose data the SDK cannot read stays listed and
+		// unnamed, because the NSF marker decides which writes the SDK refuses.
+		if data, ok := rf.data["data"].(string); ok && data != "" && len(rf.key) > 0 {
+			if plain, _, err := decryptRootFolderData(decodeBase64NoLog(data), rf.key); err == nil {
+				var parsed map[string]interface{}
+				if json.Unmarshal(bytes.TrimRight(plain, "\x00"), &parsed) == nil {
+					kf.Data = parsed
+					if name, ok := parsed["name"].(string); ok {
+						kf.Name = name
+					}
+				}
+			}
+		}
+		if i, seen := position[kf.FolderUid]; seen {
+			driveFolders[i] = kf
+			continue
+		}
+		position[kf.FolderUid] = len(driveFolders)
+		driveFolders = append(driveFolders, kf)
+	}
+	merged := make([]*KeeperFolder, 0, len(folders)+len(driveFolders))
+	for _, f := range folders {
+		if _, isDrive := position[f.FolderUid]; !isDrive {
+			merged = append(merged, f)
+		}
+	}
+	return append(merged, driveFolders...)
 }
 
 func (c *SecretsManager) GetSecretsByTitle(recordTitle string) (records []*Record, err error) {
