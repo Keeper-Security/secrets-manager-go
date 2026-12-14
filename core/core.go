@@ -1378,6 +1378,11 @@ func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr 
 					folder := NewFolderFromJson(f.(map[string]interface{}), secretKey)
 					if folder != nil {
 						folderRecords := folder.Records()
+						if folder.IsDrive {
+							for _, r := range folderRecords {
+								r.IsDrive = true
+							}
+						}
 						records = append(records, folderRecords...)
 						folders = append(folders, folder)
 					}

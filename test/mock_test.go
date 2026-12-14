@@ -253,6 +253,7 @@ type MockFolder struct {
 	Records    map[string]interface{}
 	Key        []byte // distinct folder key, encrypted with app key when dumped
 	CorruptKey bool   // when set, folderKey field is random bytes so key decryption fails
+	Data       []byte // when set, the dumped entry carries this as its data field (an NSF folder entry)
 }
 
 func NewMockFolder(uid string) *MockFolder {
@@ -297,6 +298,9 @@ func (f *MockFolder) Dump(secret []byte, flags *MockFlags) map[string]interface{
 		"folderUid": f.Uid,
 		"folderKey": folderKey,
 		"records":   records,
+	}
+	if f.Data != nil {
+		dict["data"] = core.BytesToUrlSafeStr(f.Data)
 	}
 
 	return dict

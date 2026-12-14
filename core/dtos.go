@@ -54,6 +54,8 @@ type Record struct {
 	RawJson        string
 	RecordDict     map[string]interface{}
 	Links          []RecordLink
+	// IsDrive is true when an NSF (Keeper Drive) folder holds the record.
+	IsDrive bool
 }
 
 func (r *Record) FolderUid() string {
@@ -1085,6 +1087,8 @@ type KeeperFolder struct {
 	// Data is the complete decrypted folder data. It is nil for a folder built by the caller
 	// and for a folder whose data the server did not return.
 	Data map[string]interface{}
+	// IsDrive is true for an NSF (Keeper Drive) folder.
+	IsDrive bool
 }
 
 // decryptRootFolderData reads the data of a folder that has no parent. An NSF root is AES-GCM, and the
@@ -1171,6 +1175,8 @@ type Folder struct {
 	Name          string
 	data          map[string]interface{}
 	folderRecords []map[string]interface{}
+	// IsDrive is true for an NSF (Keeper Drive) folder entry of a get_secret response.
+	IsDrive bool
 }
 
 func NewFolderFromJson(folderDict map[string]interface{}, secretKey []byte) *Folder {
@@ -1179,6 +1185,12 @@ func NewFolderFromJson(folderDict map[string]interface{}, secretKey []byte) *Fol
 	}
 	if uid, ok := folderDict["folderUid"]; ok {
 		folder.uid = strings.TrimSpace(uid.(string))
+		// Only an NSF folder entry of a get_secret response carries data, also when the SDK cannot
+		// read it. Test for presence and do not decrypt here: an NSF folder whose data fails to
+		// decrypt must stay NSF, because the NSF marker decides which writes the SDK refuses.
+		if data, ok := folderDict["data"].(string); ok && data != "" {
+			folder.IsDrive = true
+		}
 		// only /get_folders retrieves parent and name/data
 		if folderKeyEnc, ok := folderDict["folderKey"]; ok {
 			if folderKey, err := Decrypt(Base64ToBytes(folderKeyEnc.(string)), secretKey); err == nil {
