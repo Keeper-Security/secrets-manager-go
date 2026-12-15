@@ -137,7 +137,7 @@ type CreatePayload struct {
 	RecordUid     string `json:"recordUid"`
 	RecordKey     string `json:"recordKey"`
 	FolderUid     string `json:"folderUid"`
-	FolderKey     string `json:"folderKey"`
+	FolderKey     string `json:"folderKey,omitempty"` // classic body only, an NSF body has none
 	Data          string `json:"data"`
 	SubFolderUid  string `json:"subFolderUid,omitempty"`
 }
