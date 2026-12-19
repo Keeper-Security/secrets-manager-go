@@ -23,6 +23,11 @@ const (
 	maxThrottleDelaySec  int = 176 // cap on server-supplied retry_after (baseThrottleDelaySec * 2^4)
 )
 
+// maxKeyRotationRetries caps how many times one request follows the server's "use a different
+// public key" reply. A rotation needs one retry; the cap stops a configuration that cannot keep the
+// new key id from looping forever.
+const maxKeyRotationRetries = 3
+
 var (
 	keeperServers = map[string]string{
 		"US":  "keepersecurity.com",

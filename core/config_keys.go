@@ -12,6 +12,7 @@ const (
 	KEY_PRIVATE_KEY          ConfigKey = "privateKey"        // The client's private key
 	KEY_PUBLIC_KEY           ConfigKey = "publicKey"         // The client's public key
 	KEY_HOSTNAME             ConfigKey = "hostname"          // base hostname for the Secrets Manager service
+	KEY_AUTH_TYPE            ConfigKey = "authType"          // "oauth" marks a federated (OIDC) client, which has no private key
 	defaultOwnerPublicKeyId  string    = "7"
 )
 
@@ -42,6 +43,8 @@ func GetConfigKey(value string) ConfigKey {
 		return KEY_PUBLIC_KEY
 	case string(KEY_HOSTNAME):
 		return KEY_HOSTNAME
+	case string(KEY_AUTH_TYPE):
+		return KEY_AUTH_TYPE
 	default:
 		return ""
 	}
@@ -58,5 +61,6 @@ func GetConfigKeys() []ConfigKey {
 		KEY_PRIVATE_KEY,
 		KEY_PUBLIC_KEY,
 		KEY_HOSTNAME,
+		KEY_AUTH_TYPE,
 	}
 }
