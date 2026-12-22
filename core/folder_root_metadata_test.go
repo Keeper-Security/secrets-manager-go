@@ -60,16 +60,32 @@ func TestNewKeeperFolderPaddedGCMRootMetadata(t *testing.T) {
 			} else if folder.Name != "" || folder.Data != nil {
 				t.Fatal("expected the SDK to keep the folder without a name or data")
 			}
-			if tc.padPlaintext {
-				explicitFolder := NewKeeperFolder(folderMap, key, true)
-				if tc.wantMetadata {
-					if !reflect.DeepEqual(explicitFolder, folder) {
-						t.Fatal("the folder data changed when the caller selected GCM")
-					}
-				} else if explicitFolder != nil {
-					t.Fatal("expected the SDK to skip unreadable folder data when the caller selected GCM")
+			explicitFolder := NewKeeperFolder(folderMap, key, true)
+			if tc.wantMetadata {
+				if !reflect.DeepEqual(explicitFolder, folder) {
+					t.Fatal("the folder data changed when the caller selected GCM")
 				}
+			} else if explicitFolder != nil {
+				t.Fatal("expected the SDK to skip unreadable folder data when the caller selected GCM")
 			}
 		})
+	}
+}
+
+func TestNewKeeperFolderExplicitGCMDoesNotReadCBC(t *testing.T) {
+	key := bytes.Repeat([]byte{1}, Aes256KeySize)
+	encrypted, err := EncryptAesCbc([]byte(`{"name":"Classic folder"}`), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folderMap := map[string]interface{}{
+		"folderUid": "sampleFolderUID",
+		"data":      BytesToUrlSafeStr(encrypted),
+	}
+	if folder := NewKeeperFolder(folderMap, key, false); folder == nil || folder.UseGcm {
+		t.Fatal("expected automatic detection to read the CBC folder")
+	}
+	if folder := NewKeeperFolder(folderMap, key, true); folder != nil {
+		t.Fatal("expected explicit GCM selection to skip the CBC folder")
 	}
 }
