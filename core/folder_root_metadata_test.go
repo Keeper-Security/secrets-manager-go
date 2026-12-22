@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -41,10 +42,11 @@ func TestNewKeeperFolderPaddedGCMRootMetadata(t *testing.T) {
 			if !tc.padPlaintext {
 				encrypted = pad(encrypted)
 			}
-			folder := NewKeeperFolder(map[string]interface{}{
+			folderMap := map[string]interface{}{
 				"folderUid": folderUID,
 				"data":      BytesToUrlSafeStr(encrypted),
-			}, key, false)
+			}
+			folder := NewKeeperFolder(folderMap, key, false)
 			if folder == nil || folder.FolderUid != folderUID || !folder.UseGcm {
 				t.Fatal("expected a GCM root folder")
 			}
@@ -57,6 +59,16 @@ func TestNewKeeperFolderPaddedGCMRootMetadata(t *testing.T) {
 				}
 			} else if folder.Name != "" || folder.Data != nil {
 				t.Fatal("expected the SDK to keep the folder without a name or data")
+			}
+			if tc.padPlaintext {
+				explicitFolder := NewKeeperFolder(folderMap, key, true)
+				if tc.wantMetadata {
+					if !reflect.DeepEqual(explicitFolder, folder) {
+						t.Fatal("the folder data changed when the caller selected GCM")
+					}
+				} else if explicitFolder != nil {
+					t.Fatal("expected the SDK to skip unreadable folder data when the caller selected GCM")
+				}
 			}
 		})
 	}

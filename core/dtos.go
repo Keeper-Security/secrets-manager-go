@@ -1146,15 +1146,15 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
 			if decryptErr == nil {
-				rootGcm := folder.ParentUid == "" && folder.UseGcm && !useGcm
+				rootGcm := folder.ParentUid == "" && folder.UseGcm
 				if rootGcm {
 					// Root data can have zero padding before encryption.
 					folderNameJson = bytes.TrimRight(folderNameJson, "\x00")
 				}
 				data := decodeKeeperFolderData(folderNameJson)
 				if data == nil {
-					if rootGcm {
-						// Keep the root folder if it has no readable metadata.
+					if rootGcm && !useGcm {
+						// Keep the detected root folder if its metadata is not readable.
 						return &folder
 					}
 					klog.Error("error parsing folder name for " + folder.FolderUid)
