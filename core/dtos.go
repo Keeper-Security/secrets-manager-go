@@ -1086,6 +1086,21 @@ type KeeperFolder struct {
 	Data map[string]interface{}
 }
 
+func decodeKeeperFolderData(raw []byte) map[string]interface{} {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// Keep the exact number text when a rename writes the data back.
+	decoder.UseNumber()
+	var data map[string]interface{}
+	if err := decoder.Decode(&data); err != nil {
+		return nil
+	}
+	// Permit only JSON whitespace after the object.
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil
+	}
+	return data
+}
+
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
 	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
 	if key, found := folderMap["folderUid"]; found {
@@ -1110,13 +1125,8 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
 			if decryptErr == nil {
-				// UseNumber keeps numbers as written, so a rename that writes this data back
-				// does not round a 64-bit integer through float64.
-				decoder := json.NewDecoder(bytes.NewReader(folderNameJson))
-				decoder.UseNumber()
-				var data map[string]interface{}
-				if err := decoder.Decode(&data); err != nil {
-					// A JSON syntax error quotes a byte of the decrypted text, so it is not logged.
+				data := decodeKeeperFolderData(folderNameJson)
+				if data == nil {
 					klog.Error("error parsing folder name for " + folder.FolderUid)
 					return nil
 				}
