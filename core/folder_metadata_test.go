@@ -21,30 +21,30 @@ func TestNewKeeperFolderMetadataRequiresOneJSONObject(t *testing.T) {
 		{"GCM subfolder", "parentFolderUID", true, EncryptAesGcm},
 	} {
 		t.Run(cipher.name, func(t *testing.T) {
-			newFolder := func(t *testing.T, raw string) *KeeperFolder {
+			newFolder := func(t *testing.T, raw string) (*KeeperFolder, map[string]interface{}) {
 				t.Helper()
 				encrypted, err := cipher.encrypt([]byte(raw), key)
 				if err != nil {
 					t.Fatal(err)
 				}
-				return NewKeeperFolder(map[string]interface{}{
+				return newKeeperFolder(map[string]interface{}{
 					"folderUid": folderUID,
 					"parent":    cipher.parent,
 					"data":      BytesToUrlSafeStr(encrypted),
 				}, key, cipher.useGcm)
 			}
 			t.Run("JSON whitespace", func(t *testing.T) {
-				folder := newFolder(t, " \t"+data+"\n\r\t ")
+				folder, metadata := newFolder(t, " \t"+data+"\n\r\t ")
 				if folder == nil || folder.Name != "Sample folder" {
 					t.Fatal("the folder name did not read correctly")
 				}
-				if folder.Data["color"] != "blue" || folder.Data["number"] != json.Number("9007199254740993") {
+				if metadata["color"] != "blue" || metadata["number"] != json.Number("9007199254740993") {
 					t.Fatal("the folder data changed")
 				}
 			})
 			t.Run("empty object", func(t *testing.T) {
-				folder := newFolder(t, "{}")
-				if folder == nil || folder.Data == nil || len(folder.Data) != 0 {
+				folder, metadata := newFolder(t, "{}")
+				if folder == nil || metadata == nil || len(metadata) != 0 {
 					t.Fatal("the empty object did not read correctly")
 				}
 			})
@@ -60,7 +60,7 @@ func TestNewKeeperFolderMetadataRequiresOneJSONObject(t *testing.T) {
 			} {
 				t.Run(invalid.name, func(t *testing.T) {
 					log := captureLog(t)
-					if folder := newFolder(t, invalid.raw); folder != nil {
+					if folder, _ := newFolder(t, invalid.raw); folder != nil {
 						t.Fatal("expected the SDK to skip the folder")
 					}
 					text := log.String()

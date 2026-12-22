@@ -1262,16 +1262,24 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err error) {
-	folders = []*KeeperFolder{}
+type folderListing struct {
+	folders  []*KeeperFolder
+	metadata map[*KeeperFolder]map[string]interface{}
+}
+
+func (c *SecretsManager) getFolders(keepMetadata bool) (listing folderListing, err error) {
+	listing.folders = []*KeeperFolder{}
+	if keepMetadata {
+		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
+	}
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseBytes, err := c.PostQuery("get_folders", payload)
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseStr := BytesToString(decryptedResponseBytes)
@@ -1281,11 +1289,11 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
 		clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
 		if len(clientKey) == 0 {
-			return nil, errors.New("client key is missing from the storage")
+			return folderListing{}, errors.New("client key is missing from the storage")
 		}
 		encryptedAppKeyText, ok := encryptedAppKey.(string)
 		if !ok {
-			return nil, errors.New("encryptedAppKey in the server response is not text")
+			return folderListing{}, errors.New("encryptedAppKey in the server response is not text")
 		}
 		encryptedMasterKey := decodeBase64NoLog(encryptedAppKeyText)
 		if appKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
@@ -1294,7 +1302,7 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 			}
 			c.Config.Delete(KEY_CLIENT_KEY)
 		} else {
-			return nil, fmt.Errorf("failed to decrypt the application key: %w", err)
+			return folderListing{}, fmt.Errorf("failed to decrypt the application key: %w", err)
 		}
 		if ownerPubKey, found := decryptedResponseDict[string(KEY_OWNER_PUBLIC_KEY)]; found && ownerPubKey != nil {
 			if appOwnerPublicKey := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); appOwnerPublicKey != "" {
@@ -1306,7 +1314,7 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 	} else {
 		appKey = decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
 		if len(appKey) == 0 {
-			return nil, errors.New("app key is missing from the storage")
+			return folderListing{}, errors.New("app key is missing from the storage")
 		}
 	}
 
@@ -1339,7 +1347,7 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 					useGcm := false
 					if iParent, found := fmap["parent"]; found && iParent != nil {
 						if parent, ok := iParent.(string); ok && parent != "" {
-							sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
+							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
 							folderKeyBytes := decodeBase64NoLog(sKey)
 							// A wrapped AES-GCM subfolder key is 60 bytes.
 							// A wrapped AES-CBC subfolder key is 64 bytes.
@@ -1363,9 +1371,12 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 						return
 					}
 
-					folder := NewKeeperFolder(fmap, fkey, useGcm)
+					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
 					if folder != nil {
-						folders = append(folders, folder)
+						listing.folders = append(listing.folders, folder)
+						if keepMetadata && metadata != nil {
+							listing.metadata[folder] = metadata
+						}
 					}
 				}()
 			}
@@ -1605,7 +1616,8 @@ func (c *SecretsManager) GetSecretsWithOptions(queryOptions QueryOptions) (recor
 }
 
 func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
-	return c.fetchAndDecryptFolders()
+	listing, err := c.getFolders(false)
+	return listing.folders, err
 }
 
 func (c *SecretsManager) GetSecretsByTitle(recordTitle string) (records []*Record, err error) {
@@ -2008,19 +2020,20 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 		}
 	}
 
-	currentFolders, err := c.GetFolders()
+	listing, err := c.getFolders(true)
 	if err != nil {
 		return err
 	}
-	folder, err := findFolderToUpdate(currentFolders, folderUid)
+	folder, err := findFolderToUpdate(listing.folders, folderUid)
 	if err != nil {
 		return err
 	}
-	if folder.Data == nil {
+	data := listing.metadata[folder]
+	if data == nil {
 		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
-	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, folder.Data)
+	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, data)
 	if err != nil {
 		return err
 	}
