@@ -293,9 +293,12 @@ func (c *SecretsManager) init() error {
 	}
 
 	if clientId != "" && !unboundToken {
-		klog.Debug("Already bound")
-		if c.Config.Get(KEY_CLIENT_KEY) != "" {
-			c.Config.Delete(KEY_CLIENT_KEY)
+		// Keep the client key if the app key is not in storage.
+		if strings.TrimSpace(c.Config.Get(KEY_APP_KEY)) != "" {
+			klog.Debug("Already bound")
+			if c.Config.Get(KEY_CLIENT_KEY) != "" {
+				c.Config.Delete(KEY_CLIENT_KEY)
+			}
 		}
 	} else {
 		existingSecretKey := c.LoadSecretKey()
@@ -1305,10 +1308,9 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool) (
 		if len(appKey) == 0 {
 			return folderListing{}, false, errors.New("the application key in the server response is empty")
 		}
-		encodedAppKey := BytesToBase64(appKey)
-		c.Config.Set(KEY_APP_KEY, encodedAppKey)
+		c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey))
 		// Some storage implementations return the update even if the save fails.
-		if c.Config.Get(KEY_APP_KEY) != encodedAppKey {
+		if !bytes.Equal(decodeBase64NoLog(c.Config.Get(KEY_APP_KEY)), appKey) {
 			return folderListing{}, false, errors.New("failed to save the application key")
 		}
 		c.Config.Delete(KEY_CLIENT_KEY)

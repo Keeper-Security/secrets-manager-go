@@ -181,17 +181,58 @@ func TestGetFoldersKeepsClientKeyWhenAppKeySaveFails(t *testing.T) {
 		t.Fatal("The client key changed after the app key save failed.")
 	}
 
-	sm.Config = config
+	sm = ksm.NewSecretsManager(&ksm.ClientOptions{Config: config}, Ctx)
+	if sm == nil || config.Get(ksm.KEY_CLIENT_KEY) != clientKey {
+		t.Fatal("The new client did not keep the client key.")
+	}
 	folders, err = sm.GetFolders()
 	if err != nil {
-		t.Fatalf("The bind did not complete after storage became writable. Got error %v.", err)
+		t.Fatalf("The new client did not complete the bind. Got error %v.", err)
 	}
 	requireBoundFolders(t, folders, f)
 }
 
+type urlSafeAppKeyStorage struct {
+	ksm.IKeyValueStorage
+}
+
+func (s urlSafeAppKeyStorage) Set(key ksm.ConfigKey, value interface{}) map[string]interface{} {
+	if key == ksm.KEY_APP_KEY {
+		value = ksm.BytesToUrlSafeStr(ksm.Base64ToBytes(value.(string)))
+	}
+	return s.IKeyValueStorage.Set(key, value)
+}
+
+func TestGetFoldersAcceptsAppKeyWithDifferentBase64Encoding(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, f, server := newJustBoundSM(t)
+	sm.Config = urlSafeAppKeyStorage{config}
+
+	folders, err := sm.GetFolders()
+	if err != nil {
+		t.Fatalf("Expected the bind to complete. Got error %v.", err)
+	}
+	requireBoundFolders(t, folders, f)
+	if !server.bindFinished || config.Get(ksm.KEY_APP_KEY) != ksm.BytesToUrlSafeStr(f.appKey) {
+		t.Fatal("The server did not finish the bind with the stored app key.")
+	}
+}
+
+type clientKeyDeleteRefusal struct {
+	ksm.IKeyValueStorage
+}
+
+func (s clientKeyDeleteRefusal) Delete(key ksm.ConfigKey) map[string]interface{} {
+	if key == ksm.KEY_CLIENT_KEY {
+		return s.ReadStorage()
+	}
+	return s.IKeyValueStorage.Delete(key)
+}
+
 func TestGetFoldersReturnsAnErrorWhenTheBindDoesNotComplete(t *testing.T) {
 	defer ResetMockResponseQueue()
-	sm, _, _, server := newJustBoundSM(t)
+	sm, config, _, server := newJustBoundSM(t)
+	sm.Config = clientKeyDeleteRefusal{config}
 	server.repeatAppKey = true
 
 	folders, err := sm.GetFolders()
