@@ -846,6 +846,9 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
+			if errors.Is(err, errInvalidProxyURL) {
+				return nil, fmt.Errorf("error during POST request: %w", err)
+			}
 			if c.cache != nil && path == "get_secret" {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
 					klog.Warning(fmt.Sprintf("network error contacting Keeper API (%v); serving cached records", err))
@@ -2739,17 +2742,17 @@ func getRawFieldValue(field map[string]interface{}) []interface{} {
 	return nil
 }
 
-// getTransport fails closed on an unusable explicit proxy URL. url.Parse returns a nil URL on error,
-// and http.ProxyURL(nil) means "no proxy", so continuing would send the request direct and bypass the
-// egress control the operator set. Do not echo the URL or the url.Parse error: both carry the password.
+var errInvalidProxyURL = errors.New("invalid proxy URL: expected the form scheme://[user:password@]host:port")
+
+// getTransport rejects an invalid explicit proxy URL. The error does not include the URL.
 func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error) {
 	var transport *http.Transport
 
 	// If proxyUrl is provided, parse it and set Proxy
 	if proxyUrl != "" {
 		proxyURL, err := url.Parse(proxyUrl)
-		if err != nil || proxyURL.Host == "" {
-			return nil, fmt.Errorf("invalid proxy URL: expected the form scheme://[user:password@]host:port")
+		if err != nil || proxyURL.Hostname() == "" {
+			return nil, errInvalidProxyURL
 		}
 		transport = &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
