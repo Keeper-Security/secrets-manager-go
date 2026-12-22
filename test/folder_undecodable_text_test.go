@@ -1,7 +1,7 @@
 package test
 
-// KSM-1146: GetFolders must not write a key or folder data to the log when that text is not valid
-// base64, and must not hang when the parent links of two folders form a cycle.
+// GetFolders skips base64 text it cannot decode without logging it.
+// It also skips folders whose parent links form a cycle.
 
 import (
 	"strings"
@@ -120,8 +120,8 @@ func TestGetFoldersSkipsFoldersWhoseParentsFormACycle(t *testing.T) {
 	}
 }
 
-// KSM-1296 AC3: the log tells a cycle from a missing parent and names the UID where the cycle
-// closes. The walk can start at either folder, so either UID is a correct answer.
+// Check that the log identifies the folder where the cycle closes.
+// The search can start at either folder, so either UID is correct.
 func TestGetFoldersLogNamesTheFolderWhereAParentCycleCloses(t *testing.T) {
 	defer ResetMockResponseQueue()
 	log := captureLog(t)

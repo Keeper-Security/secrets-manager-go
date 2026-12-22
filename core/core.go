@@ -1341,10 +1341,8 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 						if parent, ok := iParent.(string); ok && parent != "" {
 							sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
 							folderKeyBytes := decodeBase64NoLog(sKey)
-							// GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key +
-							// 16-byte tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte
-							// padded ciphertext) - always unambiguous, mirrors the dispatch already
-							// landed in the other KSM SDKs (KSM-1043/1058/1061/1062/1063).
+							// A wrapped AES-GCM subfolder key is 60 bytes.
+							// A wrapped AES-CBC subfolder key is 64 bytes.
 							if len(folderKeyBytes) == 60 {
 								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
 									fkey = folderKey
