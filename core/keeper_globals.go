@@ -15,13 +15,18 @@ const (
 	clientIdHashTag              string = "KEEPER_SECRETS_MANAGER_CLIENT_ID" // Tag for hashing the client key to client id
 )
 
-// Throttle retry (KSM-876 / KSM-881). The backend throttles HTTP 403 {"error":"throttled"} per
+// Throttle retry. The backend throttles with HTTP 429 (or HTTP 403) and {"error":"throttled"} per
 // clientId+endpoint (100 requests / 10s window; memcached TTL 10s that resets on every request).
 const (
 	maxThrottleRetries   int = 5
 	baseThrottleDelaySec int = 11  // 1s safety margin over the backend's 10s memcached TTL
 	maxThrottleDelaySec  int = 176 // cap on server-supplied retry_after (baseThrottleDelaySec * 2^4)
 )
+
+// maxKeyRotationRetries caps how many times one request follows the server's "use a different
+// public key" reply. A rotation needs one retry; the cap stops a configuration that cannot keep the
+// new key id from looping forever.
+const maxKeyRotationRetries = 3
 
 var (
 	keeperServers = map[string]string{
