@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,13 @@ import (
 
 	klog "github.com/keeper-security/secrets-manager-go/core/logger"
 )
+
+func TestGetTransportRejectsProxyWithoutHostname(t *testing.T) {
+	transport, err := getTransport("http://:8080", true)
+	if transport != nil || !errors.Is(err, errInvalidProxyURL) {
+		t.Fatalf("expected an invalid proxy URL error and no transport, got %v and %v", err, transport)
+	}
+}
 
 // Both values carry the password "s3cret" and fail url.Parse.
 // A parsed URL with an empty Host (for example "proxy.corp:8080") is not tested

@@ -1107,6 +1107,21 @@ func decryptRootFolderData(data, key []byte) (plain []byte, useGcm bool, err err
 	return plain, false, err
 }
 
+func decodeKeeperFolderData(raw []byte) map[string]interface{} {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// Keep the exact number text when a rename writes the data back.
+	decoder.UseNumber()
+	var data map[string]interface{}
+	if err := decoder.Decode(&data); err != nil {
+		return nil
+	}
+	// Permit only JSON whitespace after the object.
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil
+	}
+	return data
+}
+
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
 	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
 	if key, found := folderMap["folderUid"]; found {
@@ -1131,17 +1146,17 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
 			if decryptErr == nil {
-				// UseNumber keeps numbers as written, so a rename that writes this data back
-				// does not round a 64-bit integer through float64.
-				decoder := json.NewDecoder(bytes.NewReader(folderNameJson))
-				decoder.UseNumber()
-				var data map[string]interface{}
-				if err := decoder.Decode(&data); err != nil {
-					if folder.ParentUid == "" && folder.UseGcm && !useGcm {
-						// The GCM tag passed, so this is a real NSF root whose data is not a name. Keep it, unnamed.
+				rootGcm := folder.ParentUid == "" && folder.UseGcm && !useGcm
+				if rootGcm {
+					// Root data can have zero padding before encryption.
+					folderNameJson = bytes.TrimRight(folderNameJson, "\x00")
+				}
+				data := decodeKeeperFolderData(folderNameJson)
+				if data == nil {
+					if rootGcm {
+						// Keep the root folder if it has no readable metadata.
 						return &folder
 					}
-					// A JSON syntax error quotes a byte of the decrypted text, so it is not logged.
 					klog.Error("error parsing folder name for " + folder.FolderUid)
 					return nil
 				}
