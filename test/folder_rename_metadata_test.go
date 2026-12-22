@@ -81,12 +81,13 @@ func (f *renameFixture) response(t *testing.T) []byte {
 type renameServer struct {
 	t           *testing.T
 	fixture     *renameFixture
+	context     **ksm.Context
 	folderReads int
 	updates     []map[string]interface{}
 }
 
 func (s *renameServer) RoundTrip(req *http.Request) (*http.Response, error) {
-	key := (*Ctx).TransmissionKey.Key
+	key := (*s.context).TransmissionKey.Key
 	endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
 	body := []byte{}
 	switch endpoint {
@@ -115,9 +116,10 @@ func (s *renameServer) RoundTrip(req *http.Request) (*http.Response, error) {
 func newRenameClient(t *testing.T, f *renameFixture) (*ksm.SecretsManager, *renameServer) {
 	t.Helper()
 	configJson := MockConfig{}.MakeJson(MockConfig{}.MakeConfig(nil, "", ksm.BytesToBase64(f.appKey), ""))
-	sm := ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(configJson)}, Ctx)
-	server := &renameServer{t: t, fixture: f}
-	(*Ctx).Transport = server
+	ctx := &ksm.Context{}
+	server := &renameServer{t: t, fixture: f, context: &ctx}
+	ctx.Transport = server
+	sm := ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(configJson)}, &ctx)
 	return sm, server
 }
 

@@ -1,7 +1,6 @@
 package test
 
-// KSM-1146: GetFolders skips a folder it cannot parse or decrypt, logs only the folder UID, and
-// returns every other folder. Each test serves the folder fixture with one entry damaged.
+// GetFolders skips entries it cannot read and keeps the other entries.
 
 import (
 	"bytes"
@@ -75,7 +74,7 @@ func requireSkipLog(t *testing.T, log string, skippedUid string, f *foldersFixtu
 	}
 }
 
-// KSM-1146 AC1: a folder entry that is not an object is skipped and the call does not crash.
+// Check that GetFolders skips entries that are not JSON objects.
 func TestGetFoldersSkipsEntryThatIsNotAnObject(t *testing.T) {
 	defer ResetMockResponseQueue()
 	f := newFoldersFixture(t)
@@ -91,7 +90,7 @@ func TestGetFoldersSkipsEntryThatIsNotAnObject(t *testing.T) {
 	requireFolders(t, folders, f.rootUid, f.gcmUid, f.cbcUid)
 }
 
-// KSM-1146 AC2: a folder with a missing or non-text folder key is skipped.
+// Check that GetFolders skips a folder when its key is missing or is not text.
 func TestGetFoldersSkipsFolderWithMissingOrNonTextKey(t *testing.T) {
 	cases := map[string]func(entry map[string]interface{}){
 		"missing":  func(e map[string]interface{}) { delete(e, "folderKey") },
@@ -119,10 +118,8 @@ func TestGetFoldersSkipsFolderWithMissingOrNonTextKey(t *testing.T) {
 	}
 }
 
-// KSM-1146 AC3: a folder whose key fails to decrypt is skipped. The first case has no data field,
-// the only way an undecryptable key used to return a folder (with an empty key and name); with
-// data present the name decryption fails and skips the folder already. The second case is a key
-// that is not a whole number of AES blocks, which makes DecryptAesCbc panic.
+// Check that GetFolders skips a folder if it cannot decrypt the key.
+// Test a folder without data and a key with an incorrect AES-CBC length.
 func TestGetFoldersSkipsFolderWhoseKeyFailsToDecrypt(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -157,9 +154,8 @@ func TestGetFoldersSkipsFolderWhoseKeyFailsToDecrypt(t *testing.T) {
 	}
 }
 
-// KSM-1146 AC3 and AC5: a folder whose data decrypts to something that is not JSON is skipped. The
-// log must not echo the decrypted text. A JSON syntax error quotes one byte of its input
-// ("invalid character 'S' ..."), so the log is also checked for that wording.
+// Check that GetFolders skips data that is not JSON.
+// Check that the log does not contain the data or the JSON error text.
 func TestGetFoldersSkipsFolderWhoseDataIsNotJson(t *testing.T) {
 	defer ResetMockResponseQueue()
 	log := captureLog(t)
@@ -181,9 +177,8 @@ func TestGetFoldersSkipsFolderWhoseDataIsNotJson(t *testing.T) {
 	requireSkipLog(t, log.String(), f.gcmUid, f, "SECRET", "invalid character", ksm.BytesToUrlSafeStr(bad))
 }
 
-// KSM-1146: an encryptedAppKey that is not text returns an error and does not crash. The client
-// key is set after the client is built (building it removes the key when an app key exists) so
-// the call gets past the client-key check to the type assertion.
+// Check that GetFolders returns an error when encryptedAppKey is not text.
+// Set the client key after setup because setup removes it when the app key exists.
 func TestGetFoldersRejectsNonTextEncryptedAppKey(t *testing.T) {
 	defer ResetMockResponseQueue()
 	f := newFoldersFixture(t)

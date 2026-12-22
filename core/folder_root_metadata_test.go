@@ -46,7 +46,7 @@ func TestNewKeeperFolderPaddedGCMRootMetadata(t *testing.T) {
 				"folderUid": folderUID,
 				"data":      BytesToUrlSafeStr(encrypted),
 			}
-			folder := NewKeeperFolder(folderMap, key, false)
+			folder, metadata := newKeeperFolder(folderMap, key, false)
 			if folder == nil || folder.FolderUid != folderUID || !folder.UseGcm {
 				t.Fatal("expected a GCM root folder")
 			}
@@ -54,15 +54,15 @@ func TestNewKeeperFolderPaddedGCMRootMetadata(t *testing.T) {
 				if folder.Name != "Sample folder" {
 					t.Fatal("the folder name did not read correctly")
 				}
-				if folder.Data["color"] != "blue" || folder.Data["number"] != json.Number("9007199254740993") {
+				if metadata["color"] != "blue" || metadata["number"] != json.Number("9007199254740993") {
 					t.Fatal("the folder data changed")
 				}
-			} else if folder.Name != "" || folder.Data != nil {
+			} else if folder.Name != "" || metadata != nil {
 				t.Fatal("expected the SDK to keep the folder without a name or data")
 			}
-			explicitFolder := NewKeeperFolder(folderMap, key, true)
+			explicitFolder, explicitMetadata := newKeeperFolder(folderMap, key, true)
 			if tc.wantMetadata {
-				if !reflect.DeepEqual(explicitFolder, folder) {
+				if !reflect.DeepEqual(explicitFolder, folder) || !reflect.DeepEqual(explicitMetadata, metadata) {
 					t.Fatal("the folder data changed when the caller selected GCM")
 				}
 			} else if explicitFolder != nil {

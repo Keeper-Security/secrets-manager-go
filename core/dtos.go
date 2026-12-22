@@ -1082,9 +1082,6 @@ type KeeperFolder struct {
 	ParentUid string
 	Name      string
 	UseGcm    bool
-	// Data is the complete decrypted folder data. It is nil for a folder built by the caller
-	// and for a folder whose data the server did not return.
-	Data map[string]interface{}
 }
 
 // decryptRootFolderGcm reads root data with or without zero padding. The tag can
@@ -1128,7 +1125,13 @@ func decodeKeeperFolderData(raw []byte) map[string]interface{} {
 }
 
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
+	folder, _ := newKeeperFolder(folderMap, folderKey, useGcm)
+	return folder
+}
+
+func newKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) (*KeeperFolder, map[string]interface{}) {
 	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
+	var data map[string]interface{}
 	if key, found := folderMap["folderUid"]; found {
 		if val, ok := key.(string); ok {
 			folder.FolderUid = val
@@ -1157,35 +1160,34 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 			if decryptErr == nil {
 				rootGcm := folder.ParentUid == "" && folder.UseGcm
 				if rootGcm {
-					// Root data can have zero padding before encryption.
+					// The server can add zero padding before encryption.
 					folderNameJson = bytes.TrimRight(folderNameJson, "\x00")
 				}
-				data := decodeKeeperFolderData(folderNameJson)
+				data = decodeKeeperFolderData(folderNameJson)
 				if data == nil {
 					if rootGcm && !useGcm {
-						// Keep the detected root folder if its metadata is not readable.
-						return &folder
+						// Keep the detected root folder if the SDK cannot read its metadata.
+						return &folder, nil
 					}
 					klog.Error("error parsing folder name for " + folder.FolderUid)
-					return nil
+					return nil, nil
 				}
 				if rawName, found := data["name"]; found && rawName != nil {
 					name, isString := rawName.(string)
 					if !isString {
 						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
-						return nil
+						return nil, nil
 					}
 					folder.Name = name
 				}
-				folder.Data = data
 			} else {
 				klog.Error("error decrypting folder name for " + folder.FolderUid)
-				return nil
+				return nil, nil
 			}
 		}
 	}
 
-	return &folder
+	return &folder, data
 }
 
 type Folder struct {

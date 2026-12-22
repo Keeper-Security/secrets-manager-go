@@ -1262,19 +1262,23 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-func (c *SecretsManager) fetchAndDecryptFolders(finishBind bool) (folders []*KeeperFolder, justBound bool, err error) {
-	folders = []*KeeperFolder{}
+type folderListing struct {
+	folders  []*KeeperFolder
+	metadata map[*KeeperFolder]map[string]interface{}
+}
+
+func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool) (listing folderListing, justBound bool, err error) {
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
-		return nil, false, err
+		return folderListing{}, false, err
 	}
 	if finishBind && payload.PublicKey != "" {
-		return nil, false, errors.New("cannot finish the bind: app key is missing from the storage")
+		return folderListing{}, false, errors.New("cannot finish the bind: app key is missing from the storage")
 	}
 
 	decryptedResponseBytes, err := c.PostQuery("get_folders", payload)
 	if err != nil {
-		return nil, false, err
+		return folderListing{}, false, err
 	}
 
 	decryptedResponseStr := BytesToString(decryptedResponseBytes)
@@ -1283,29 +1287,29 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind bool) (folders []*Kee
 	var appKey []byte
 	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
 		if finishBind {
-			return nil, false, errors.New("the application bind did not complete")
+			return folderListing{}, false, errors.New("the application bind did not complete")
 		}
 		clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
 		if len(clientKey) == 0 {
-			return nil, false, errors.New("client key is missing from the storage")
+			return folderListing{}, false, errors.New("client key is missing from the storage")
 		}
 		encryptedAppKeyText, ok := encryptedAppKey.(string)
 		if !ok {
-			return nil, false, errors.New("encryptedAppKey in the server response is not text")
+			return folderListing{}, false, errors.New("encryptedAppKey in the server response is not text")
 		}
 		encryptedMasterKey := decodeBase64NoLog(encryptedAppKeyText)
 		appKey, err = Decrypt(encryptedMasterKey, clientKey)
 		if err != nil {
-			return nil, false, fmt.Errorf("failed to decrypt the application key: %w", err)
+			return folderListing{}, false, fmt.Errorf("failed to decrypt the application key: %w", err)
 		}
 		if len(appKey) == 0 {
-			return nil, false, errors.New("the application key in the server response is empty")
+			return folderListing{}, false, errors.New("the application key in the server response is empty")
 		}
 		encodedAppKey := BytesToBase64(appKey)
 		c.Config.Set(KEY_APP_KEY, encodedAppKey)
 		// Some storage implementations return the update even if the save fails.
 		if c.Config.Get(KEY_APP_KEY) != encodedAppKey {
-			return nil, false, errors.New("failed to save the application key")
+			return folderListing{}, false, errors.New("failed to save the application key")
 		}
 		c.Config.Delete(KEY_CLIENT_KEY)
 		justBound = true
@@ -1319,8 +1323,13 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind bool) (folders []*Kee
 	} else {
 		appKey = decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
 		if len(appKey) == 0 {
-			return nil, false, errors.New("app key is missing from the storage")
+			return folderListing{}, false, errors.New("app key is missing from the storage")
 		}
+	}
+
+	listing.folders = []*KeeperFolder{}
+	if keepMetadata {
+		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
 	}
 
 	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
@@ -1352,12 +1361,10 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind bool) (folders []*Kee
 					useGcm := false
 					if iParent, found := fmap["parent"]; found && iParent != nil {
 						if parent, ok := iParent.(string); ok && parent != "" {
-							sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
+							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
 							folderKeyBytes := decodeBase64NoLog(sKey)
-							// GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key +
-							// 16-byte tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte
-							// padded ciphertext) - always unambiguous, mirrors the dispatch already
-							// landed in the other KSM SDKs (KSM-1043/1058/1061/1062/1063).
+							// A wrapped AES-GCM subfolder key is 60 bytes.
+							// A wrapped AES-CBC subfolder key is 64 bytes.
 							if len(folderKeyBytes) == 60 {
 								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
 									fkey = folderKey
@@ -1378,9 +1385,12 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind bool) (folders []*Kee
 						return
 					}
 
-					folder := NewKeeperFolder(fmap, fkey, useGcm)
+					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
 					if folder != nil {
-						folders = append(folders, folder)
+						listing.folders = append(listing.folders, folder)
+						if keepMetadata && metadata != nil {
+							listing.metadata[folder] = metadata
+						}
 					}
 				}()
 			}
@@ -1619,17 +1629,21 @@ func (c *SecretsManager) GetSecretsWithOptions(queryOptions QueryOptions) (recor
 	return resp.Records, rerr
 }
 
-func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
-	folders, justBound, err := c.fetchAndDecryptFolders(false)
+func (c *SecretsManager) getFolders(keepMetadata bool) (folderListing, error) {
+	listing, justBound, err := c.fetchAndDecryptFolders(false, keepMetadata)
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
-	// The server finishes a bind only when the client sends one more request without its public
-	// key. Without it, a write right after a first GetFolders call is refused.
+	// The server needs a second request without the public key to finish the bind.
 	if justBound {
-		folders, _, err = c.fetchAndDecryptFolders(true)
+		listing, _, err = c.fetchAndDecryptFolders(true, keepMetadata)
 	}
-	return folders, err
+	return listing, err
+}
+
+func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
+	listing, err := c.getFolders(false)
+	return listing.folders, err
 }
 
 func (c *SecretsManager) GetSecretsByTitle(recordTitle string) (records []*Record, err error) {
@@ -2032,19 +2046,20 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 		}
 	}
 
-	currentFolders, err := c.GetFolders()
+	listing, err := c.getFolders(true)
 	if err != nil {
 		return err
 	}
-	folder, err := findFolderToUpdate(currentFolders, folderUid)
+	folder, err := findFolderToUpdate(listing.folders, folderUid)
 	if err != nil {
 		return err
 	}
-	if folder.Data == nil {
+	data := listing.metadata[folder]
+	if data == nil {
 		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
-	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, folder.Data)
+	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, data)
 	if err != nil {
 		return err
 	}
@@ -2894,6 +2909,11 @@ func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error)
 	if proxyUrl != "" {
 		proxyURL, err := url.Parse(proxyUrl)
 		if err != nil || proxyURL.Hostname() == "" {
+			return nil, errInvalidProxyURL
+		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
 			return nil, errInvalidProxyURL
 		}
 		transport = &http.Transport{
