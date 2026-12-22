@@ -399,7 +399,7 @@ func (c *SecretsManager) PrepareContext() *Context {
 
 	// While not used in the normal operations, it's used for mocking unit tests.
 	if appKey := c.Config.Get(KEY_APP_KEY); appKey != "" {
-		secretKey = Base64ToBytes(appKey)
+		secretKey = decodeBase64NoLog(appKey)
 	}
 
 	if clientId == "" {
@@ -820,10 +820,11 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 		return nil, fmt.Errorf("unable to update folder - client Id is missing from the configuration")
 	}
 
-	// Drive (NSF) folders require AES-GCM for both the folder key wrap and folder data
-	// (KSM-1064); CBC produces "invalid sharedFolderKey" against NSF-enabled endpoints.
+	// Classic subfolders stay AES-CBC (64-byte wrapped key) until CBC is retired. Do not switch
+	// this to AES-GCM: clients that read a 60-byte key under a classic parent as an NSF key,
+	// including Go 1.7.0 and Commander, cannot open the folder.
 	folderKey, _ := GetRandomBytes(32)
-	if encryptedFolderKey, err := EncryptAesGcm(folderKey, sharedFolderKey); err == nil {
+	if encryptedFolderKey, err := EncryptAesCbc(folderKey, sharedFolderKey); err == nil {
 		payload.SharedFolderKey = BytesToUrlSafeStr(encryptedFolderKey)
 	} else {
 		return nil, err
@@ -832,7 +833,7 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 	keeperFolderName := map[string]interface{}{"name": folderName}
 	folderDataJson := DictToJson(keeperFolderName)
 	folderDataBytes := []byte(folderDataJson)
-	if encryptedFolderData, err := EncryptAesGcm(folderDataBytes, folderKey); err == nil {
+	if encryptedFolderData, err := EncryptAesCbc(folderDataBytes, folderKey); err == nil {
 		payload.Data = BytesToUrlSafeStr(encryptedFolderData)
 	} else {
 		return nil, err
@@ -841,16 +842,26 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 	return &payload, nil
 }
 
-func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte, useGcm bool) (res *UpdateFolderPayload, err error) {
+// prepareUpdateFolderPayload writes folderData back with only the name replaced. The web vault keeps
+// more than the name there (the color), so a name-only write would erase it. Do not build the data
+// from the name alone, and do not log or return it in an error: it is folder metadata.
+func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte, useGcm bool, folderData map[string]interface{}) (res *UpdateFolderPayload, err error) {
 	payload := UpdateFolderPayload{
 		ClientVersion: keeperSecretsManagerClientId,
 		ClientId:      c.Config.Get(KEY_CLIENT_ID),
 		FolderUid:     folderUid,
 	}
 
-	keeperFolderName := map[string]interface{}{"name": folderName}
-	folderDataJson := DictToJson(keeperFolderName)
-	folderDataBytes := []byte(folderDataJson)
+	// Copy so the caller's folder object keeps its own data.
+	keeperFolderData := make(map[string]interface{}, len(folderData)+1)
+	for key, value := range folderData {
+		keeperFolderData[key] = value
+	}
+	keeperFolderData["name"] = folderName
+	folderDataBytes, err := json.Marshal(keeperFolderData)
+	if err != nil {
+		return nil, fmt.Errorf("unable to update folder - folder data for %s cannot be serialized", folderUid)
+	}
 	// Use the same cipher the folder was created with (KSM-1064)
 	var encryptErr error
 	var encryptedFolderData []byte
@@ -925,6 +936,9 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
+			if errors.Is(err, errInvalidProxyURL) {
+				return nil, fmt.Errorf("error during POST request: %w", err)
+			}
 			if c.cache != nil && path == "get_secret" {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
 					klog.Warning(fmt.Sprintf("network error contacting Keeper API (%v); serving cached records", err))
@@ -1040,7 +1054,11 @@ func (c *SecretsManager) PostFunction(
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, verifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, verifySslCerts)
+		if err != nil {
+			return NewKsmHttpResponse(0, nil, nil), err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -1200,11 +1218,24 @@ func (c *SecretsManager) HandleHttpError(rs *http.Response, body []byte, httpErr
 }
 
 func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, parent string) []byte {
+	// A server response whose parent links form a cycle never reaches a shared folder. Return nil
+	// the second time a parent comes up, so the caller skips the folder. The log line names the
+	// folder where the loop closes, so a cycle does not read like a missing parent. It holds a
+	// folder UID only.
+	visited := map[string]bool{}
 	for {
+		if visited[parent] {
+			klog.Warning("The parent links of folder " + parent + " form a cycle that never reaches a shared folder")
+			return nil
+		}
+		visited[parent] = true
 		parentFolderUid := ""
 		parentFolderParentUid := ""
 		for _, f := range responseFolders {
-			fmap := f.(map[string]interface{})
+			fmap, ok := f.(map[string]interface{})
+			if !ok {
+				continue
+			}
 			if iUid, found := fmap["folderUid"]; found && iUid != nil {
 				if fuid, ok := iUid.(string); ok && fuid == parent {
 					parentFolderUid = fuid
@@ -1231,16 +1262,24 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err error) {
-	folders = []*KeeperFolder{}
+type folderListing struct {
+	folders  []*KeeperFolder
+	metadata map[*KeeperFolder]map[string]interface{}
+}
+
+func (c *SecretsManager) getFolders(keepMetadata bool) (listing folderListing, err error) {
+	listing.folders = []*KeeperFolder{}
+	if keepMetadata {
+		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
+	}
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseBytes, err := c.PostQuery("get_folders", payload)
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseStr := BytesToString(decryptedResponseBytes)
@@ -1248,18 +1287,22 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 
 	var appKey []byte
 	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
-		clientKey := UrlSafeStrToBytes(c.Config.Get(KEY_CLIENT_KEY))
+		clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
 		if len(clientKey) == 0 {
-			return nil, errors.New("client key is missing from the storage")
+			return folderListing{}, errors.New("client key is missing from the storage")
 		}
-		encryptedMasterKey := UrlSafeStrToBytes(encryptedAppKey.(string))
+		encryptedAppKeyText, ok := encryptedAppKey.(string)
+		if !ok {
+			return folderListing{}, errors.New("encryptedAppKey in the server response is not text")
+		}
+		encryptedMasterKey := decodeBase64NoLog(encryptedAppKeyText)
 		if appKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
 			if cfg := c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey)); len(cfg) < 1 {
 				klog.Error("failed to set the application key")
 			}
 			c.Config.Delete(KEY_CLIENT_KEY)
 		} else {
-			return nil, fmt.Errorf("failed to decrypt the application key: %w", err)
+			return folderListing{}, fmt.Errorf("failed to decrypt the application key: %w", err)
 		}
 		if ownerPubKey, found := decryptedResponseDict[string(KEY_OWNER_PUBLIC_KEY)]; found && ownerPubKey != nil {
 			if appOwnerPublicKey := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); appOwnerPublicKey != "" {
@@ -1269,51 +1312,73 @@ func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err 
 			}
 		}
 	} else {
-		appKey = Base64ToBytes(c.Config.Get(KEY_APP_KEY))
+		appKey = decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
 		if len(appKey) == 0 {
-			return nil, errors.New("app key is missing from the storage")
+			return folderListing{}, errors.New("app key is missing from the storage")
 		}
 	}
 
 	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
 		if siFolders, ok := foldersResp.([]interface{}); ok {
 			for _, f := range siFolders {
-				fkey := []byte{}
-				useGcm := false
-				fmap := f.(map[string]interface{})
-				if iParent, found := fmap["parent"]; found && iParent != nil {
-					if parent, ok := iParent.(string); ok && parent != "" {
-						sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
-						sKey := fmap["folderKey"].(string)
-						folderKeyBytes := UrlSafeStrToBytes(sKey)
-						// GCM-wrapped subfolder keys are 60 bytes (12-byte nonce + 32-byte key +
-						// 16-byte tag); legacy CBC-wrapped keys are 64 bytes (16-byte IV + 48-byte
-						// padded ciphertext) - always unambiguous, mirrors the dispatch already
-						// landed in the other KSM SDKs (KSM-1043/1058/1061/1062/1063).
-						if len(folderKeyBytes) == 60 {
-							if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+				func() {
+					fmap, ok := f.(map[string]interface{})
+					if !ok {
+						klog.Error("Folder skipped: the entry is not an object")
+						return
+					}
+					folderUid, _ := fmap["folderUid"].(string)
+					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
+					skip := func(reason string) {
+						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
+					}
+					defer func() {
+						if r := recover(); r != nil {
+							skip("an error while decrypting the folder")
+						}
+					}()
+
+					sKey, ok := fmap["folderKey"].(string)
+					if !ok {
+						skip("the folder key is missing or is not text")
+						return
+					}
+					fkey := []byte{}
+					useGcm := false
+					if iParent, found := fmap["parent"]; found && iParent != nil {
+						if parent, ok := iParent.(string); ok && parent != "" {
+							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
+							folderKeyBytes := decodeBase64NoLog(sKey)
+							// A wrapped AES-GCM subfolder key is 60 bytes.
+							// A wrapped AES-CBC subfolder key is 64 bytes.
+							if len(folderKeyBytes) == 60 {
+								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+									fkey = folderKey
+									useGcm = true
+								}
+							} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
 								fkey = folderKey
-								useGcm = true
 							}
-						} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
+						}
+					} else {
+						// no parent - use appKey to decrypt
+						if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
 							fkey = folderKey
 						}
 					}
-				} else {
-					// no parent - use appKey to decrypt
-					sKey := fmap["folderKey"].(string)
-					if folderKey, err := Decrypt(UrlSafeStrToBytes(sKey), appKey); err == nil {
-						fkey = folderKey
+					if len(fkey) == 0 {
+						skip("the folder key failed to decrypt")
+						return
 					}
-				}
-				if len(fkey) == 0 {
-					klog.Error("failed to decrypt the folder key")
-				}
 
-				folder := NewKeeperFolder(fmap, fkey, useGcm)
-				if folder != nil {
-					folders = append(folders, folder)
-				}
+					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
+					if folder != nil {
+						listing.folders = append(listing.folders, folder)
+						if keepMetadata && metadata != nil {
+							listing.metadata[folder] = metadata
+						}
+					}
+				}()
 			}
 		} else {
 			klog.Error("folder JSON is in incorrect format")
@@ -1551,7 +1616,8 @@ func (c *SecretsManager) GetSecretsWithOptions(queryOptions QueryOptions) (recor
 }
 
 func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
-	return c.fetchAndDecryptFolders()
+	listing, err := c.getFolders(false)
+	return listing.folders, err
 }
 
 func (c *SecretsManager) GetSecretsByTitle(recordTitle string) (records []*Record, err error) {
@@ -1716,7 +1782,11 @@ func (c *SecretsManager) fileUpload(url, parameters string, successStatusCode in
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, c.VerifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, c.VerifySslCerts)
+		if err != nil {
+			return err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -1932,30 +2002,38 @@ func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName st
 	return payload.FolderUid, nil
 }
 
-// UpdateFolder changes the folder metadata - currently folder name only
-// folders == nil will force downloading all folders metadata with every request
+func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
+	for _, fldr := range folders {
+		if fldr != nil && fldr.FolderUid == folderUid && len(fldr.FolderKey) > 0 {
+			return fldr, nil
+		}
+	}
+	return nil, errors.New("Unable to update folder - folder key for " + folderUid + " not found")
+}
+
+// UpdateFolder changes the folder name. It reads the current folder data before it sends the update.
+// If folders is not empty, it must contain the target folder and its key.
 func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*KeeperFolder) (err error) {
-	if len(folders) == 0 {
-		if folders, err = c.GetFolders(); err != nil {
+	if len(folders) > 0 {
+		if _, err := findFolderToUpdate(folders, folderUid); err != nil {
 			return err
 		}
 	}
 
-	folderKey := []byte{}
-	useGcm := false
-	for _, fldr := range folders {
-		if fldr.FolderUid == folderUid {
-			folderKey = fldr.FolderKey
-			useGcm = fldr.UseGcm
-			break
-		}
+	listing, err := c.getFolders(true)
+	if err != nil {
+		return err
+	}
+	folder, err := findFolderToUpdate(listing.folders, folderUid)
+	if err != nil {
+		return err
+	}
+	data := listing.metadata[folder]
+	if data == nil {
+		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
-	if len(folderKey) == 0 {
-		return errors.New("Unable to update folder - folder key for " + folderUid + " not found")
-	}
-
-	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folderKey, useGcm)
+	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, data)
 	if err != nil {
 		return err
 	}
@@ -2795,14 +2873,22 @@ func getRawFieldValue(field map[string]interface{}) []interface{} {
 	return nil
 }
 
-func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
+var errInvalidProxyURL = errors.New("invalid proxy URL: expected the form scheme://[user:password@]host:port")
+
+// getTransport rejects an invalid explicit proxy URL. The error does not include the URL.
+func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error) {
 	var transport *http.Transport
 
 	// If proxyUrl is provided, parse it and set Proxy
 	if proxyUrl != "" {
 		proxyURL, err := url.Parse(proxyUrl)
-		if err != nil {
-			klog.Error(fmt.Sprintf("Error parsing proxy URL: %s", err.Error()))
+		if err != nil || proxyURL.Hostname() == "" {
+			return nil, errInvalidProxyURL
+		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, errInvalidProxyURL
 		}
 		transport = &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
@@ -2821,5 +2907,5 @@ func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
-	return transport
+	return transport, nil
 }

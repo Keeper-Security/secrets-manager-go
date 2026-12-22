@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1082,8 +1083,29 @@ type KeeperFolder struct {
 	UseGcm    bool
 }
 
+func decodeKeeperFolderData(raw []byte) map[string]interface{} {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// Keep the exact number text when a rename writes the data back.
+	decoder.UseNumber()
+	var data map[string]interface{}
+	if err := decoder.Decode(&data); err != nil {
+		return nil
+	}
+	// Permit only JSON whitespace after the object.
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil
+	}
+	return data
+}
+
 func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
+	folder, _ := newKeeperFolder(folderMap, folderKey, useGcm)
+	return folder
+}
+
+func newKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) (*KeeperFolder, map[string]interface{}) {
 	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
+	var data map[string]interface{}
 	if key, found := folderMap["folderUid"]; found {
 		if val, ok := key.(string); ok {
 			folder.FolderUid = val
@@ -1101,28 +1123,32 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 			var folderNameJson []byte
 			var decryptErr error
 			if useGcm {
-				folderNameJson, decryptErr = Decrypt(UrlSafeStrToBytes(val), folderKey)
+				folderNameJson, decryptErr = Decrypt(decodeBase64NoLog(val), folderKey)
 			} else {
-				folderNameJson, decryptErr = DecryptAesCbc(UrlSafeStrToBytes(val), folderKey)
+				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
 			}
 			if decryptErr == nil {
-				folderName := struct {
-					Name string `json:"name"`
-				}{}
-				if err := json.Unmarshal(folderNameJson, &folderName); err == nil {
-					folder.Name = folderName.Name
-				} else {
-					klog.Error("error parsing folder name for " + folder.FolderUid + ": " + err.Error())
-					return nil
+				data = decodeKeeperFolderData(folderNameJson)
+				if data == nil {
+					klog.Error("error parsing folder name for " + folder.FolderUid)
+					return nil, nil
+				}
+				if rawName, found := data["name"]; found && rawName != nil {
+					name, isString := rawName.(string)
+					if !isString {
+						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
+						return nil, nil
+					}
+					folder.Name = name
 				}
 			} else {
-				klog.Error("error decrypting folder name for " + folder.FolderUid + ": " + decryptErr.Error())
-				return nil
+				klog.Error("error decrypting folder name for " + folder.FolderUid)
+				return nil, nil
 			}
 		}
 	}
 
-	return &folder
+	return &folder, data
 }
 
 type Folder struct {

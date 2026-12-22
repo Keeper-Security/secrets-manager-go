@@ -153,7 +153,8 @@ sm := ksm.NewSecretsManager(&ksm.ClientOptions{
 })
 ```
 
-If `ProxyUrl` is not set, the standard `HTTPS_PROXY` and `HTTP_PROXY` environment variables are honored automatically.
+An explicit `ProxyUrl` must include a hostname and one of these schemes: `http`, `https`, `socks5`, or `socks5h`.
+If you do not set `ProxyUrl`, the SDK uses the standard `HTTPS_PROXY` and `HTTP_PROXY` environment variables.
 
 ### Federated (OIDC) clients
 
