@@ -1874,32 +1874,25 @@ func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolde
 	return nil, errors.New("Unable to update folder - folder key for " + folderUid + " not found")
 }
 
-// UpdateFolder changes the folder metadata - currently folder name only
-// folders == nil will force downloading all folders metadata with every request
+// UpdateFolder changes the folder name. It reads the current folder data before it sends the update.
+// If folders is not empty, it must contain the target folder and its key.
 func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*KeeperFolder) (err error) {
-	if len(folders) == 0 {
-		if folders, err = c.GetFolders(); err != nil {
+	if len(folders) > 0 {
+		if _, err := findFolderToUpdate(folders, folderUid); err != nil {
 			return err
 		}
 	}
 
-	folder, err := findFolderToUpdate(folders, folderUid)
+	currentFolders, err := c.GetFolders()
 	if err != nil {
 		return err
 	}
-
-	// A supplied list can hold folders built by the caller, with no data. Read the folders once
-	// more and take the key, cipher and data from the result, so the rename cannot erase fields.
+	folder, err := findFolderToUpdate(currentFolders, folderUid)
+	if err != nil {
+		return err
+	}
 	if folder.Data == nil {
-		if folders, err = c.GetFolders(); err != nil {
-			return err
-		}
-		if folder, err = findFolderToUpdate(folders, folderUid); err != nil {
-			return err
-		}
-		if folder.Data == nil {
-			return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
-		}
+		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
 	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, folder.Data)
