@@ -2872,6 +2872,11 @@ func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error)
 		if err != nil || proxyURL.Hostname() == "" {
 			return nil, errInvalidProxyURL
 		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, errInvalidProxyURL
+		}
 		transport = &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		}

@@ -101,6 +101,7 @@ func TestCacheFallbackOnNetworkError(t *testing.T) {
 }
 
 func TestGetSecretsReturnsInvalidProxyErrorWithCache(t *testing.T) {
+	t.Setenv("KSM_HOSTNAME", "localhost")
 	defer ResetMockResponseQueue()
 
 	configJson := MockConfig{}.MakeJson(MockConfig{}.MakeConfig(nil, "", "", ""))
