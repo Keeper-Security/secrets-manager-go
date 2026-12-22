@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -31,6 +32,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	klog "github.com/keeper-security/secrets-manager-go/core/logger"
 )
@@ -60,6 +63,18 @@ type ClientOptions struct {
 
 	// ProxyUrl specifies the URL of the proxy to use
 	ProxyUrl string
+
+	// OidcToken is the OIDC token for a federated configuration (authType "oauth"). Use it for a
+	// token that outlives the client. For a short-lived or rotated token use OidcTokenFunc or
+	// KSM_OIDC_TOKEN_FILE instead. It is ignored for other configurations.
+	OidcToken string
+
+	// OidcTokenFunc returns the OIDC token for a federated configuration (authType "oauth"). The
+	// SDK calls it before every request attempt, including retries, so it can return a fresh
+	// token each time. It is ignored for other configurations. Set OidcToken or OidcTokenFunc,
+	// not both. When neither is set, the SDK reads the file named by KSM_OIDC_TOKEN_FILE before
+	// every request, then falls back to KSM_OIDC_TOKEN.
+	OidcTokenFunc func() (string, error)
 }
 
 type SecretsManager struct {
@@ -70,6 +85,13 @@ type SecretsManager struct {
 	context        **Context
 	cache          ICache
 	ProxyUrl       string
+
+	mu                 sync.Mutex // guards unsavedKeyId and unsavedKeyIdWarned
+	oidcToken          string
+	oidcTokenFunc      func() (string, error)
+	oidcOwnerKeyWarned bool
+	unsavedKeyId       *unsavedServerKeyId
+	unsavedKeyIdWarned bool
 }
 
 // NewSecretsManager returns new *SecretsManager initialized with the options provided.
@@ -152,6 +174,13 @@ func NewSecretsManager(options *ClientOptions, arg ...interface{}) *SecretsManag
 		sm.Config = NewFileKeyValueStorage()
 	}
 
+	// A federated configuration can't redeem a one-time token. Refuse it before writing anything
+	// (the token or the hostname) into that configuration.
+	if oidc, _ := isOidcConfig(sm.Config); oidc && strings.TrimSpace(sm.Token) != "" {
+		klog.Error("a one-time access token cannot be used with a federated (authType 'oauth') configuration")
+		return nil
+	}
+
 	// If the hostname or client key are set in the args, make sure they make their way into the config.
 	// They will override what is already in the config if they exist.
 	if cKey := strings.TrimSpace(sm.Token); cKey != "" {
@@ -161,9 +190,12 @@ func NewSecretsManager(options *ClientOptions, arg ...interface{}) *SecretsManag
 		sm.Config.Set(KEY_HOSTNAME, srv)
 	}
 
-	// Make sure our public key id is set and pointing an existing key.
+	// Make sure our public key id is set and pointing an existing key. A federated configuration
+	// without one uses the default in memory (it may be read-only); see serverPublicKeyId.
 	pkid := strings.TrimSpace(sm.Config.Get(KEY_SERVER_PUBLIC_KEY_ID))
-	if pkid == "" {
+	if _, known := keeperServerPublicKeys[pkid]; !known && sm.IsOidcConfig() {
+		klog.Debug("Federated configuration has no usable server public key id; using the default in memory: " + defaultKeeperServerPublicKeyId)
+	} else if pkid == "" {
 		klog.Debug("Setting public key id to the default: " + defaultKeeperServerPublicKeyId)
 		sm.Config.Set(KEY_SERVER_PUBLIC_KEY_ID, defaultKeeperServerPublicKeyId)
 	} else if _, found := keeperServerPublicKeys[pkid]; !found {
@@ -175,11 +207,47 @@ func NewSecretsManager(options *ClientOptions, arg ...interface{}) *SecretsManag
 		sm.ProxyUrl = options.ProxyUrl
 	}
 
+	if err := sm.initOidc(options); err != nil {
+		klog.Error(err.Error())
+		return nil
+	}
+
 	if err := sm.init(); err != nil {
 		klog.Error(err.Error())
 		return nil
 	}
 	return sm
+}
+
+// initOidc checks a federated (OIDC) configuration and copies the token options. It runs before
+// init(), so a federated configuration never reaches the one-time token or key generation path.
+func (c *SecretsManager) initOidc(options *ClientOptions) error {
+	oidc, err := isOidcConfig(c.Config)
+	if err != nil {
+		return err
+	}
+	hasTokenOption := options != nil && (options.OidcTokenFunc != nil || strings.TrimSpace(options.OidcToken) != "")
+	if !oidc {
+		if hasTokenOption {
+			klog.Warning("An OIDC token option is set, but the configuration is not a federated (authType 'oauth') configuration. The SDK ignores the token and signs requests.")
+		}
+		return nil
+	}
+	if options != nil && options.OidcTokenFunc != nil && strings.TrimSpace(options.OidcToken) != "" {
+		return errors.New("set ClientOptions.OidcToken or ClientOptions.OidcTokenFunc, not both")
+	}
+	if strings.TrimSpace(c.Token) != "" {
+		return errors.New("a one-time access token cannot be used with a federated (authType 'oauth') configuration")
+	}
+	if err := validateOidcConfig(c.Config); err != nil {
+		return err
+	}
+	if options != nil {
+		c.oidcToken = options.OidcToken
+		c.oidcTokenFunc = options.OidcTokenFunc
+	}
+	c.warnOidcOwnerKey()
+	return nil
 }
 
 func (c *SecretsManager) NotationPrefix() string {
@@ -318,11 +386,7 @@ func (c *SecretsManager) GenerateTransmissionKey(keyId string) *TransmissionKey 
 func (c *SecretsManager) PrepareContext() *Context {
 	// Get the index of the public key we need to use.
 	// If not set, set it the default and save it back into the config.
-	keyId := strings.TrimSpace(c.Config.Get(KEY_SERVER_PUBLIC_KEY_ID))
-	if keyId == "" {
-		keyId = defaultKeeperServerPublicKeyId
-		c.Config.Set(KEY_SERVER_PUBLIC_KEY_ID, keyId)
-	}
+	keyId := c.serverPublicKeyId()
 
 	// Generate the transmission key using the public key at the key id index
 	transmissionKey := c.GenerateTransmissionKey(keyId)
@@ -335,7 +399,7 @@ func (c *SecretsManager) PrepareContext() *Context {
 
 	// While not used in the normal operations, it's used for mocking unit tests.
 	if appKey := c.Config.Get(KEY_APP_KEY); appKey != "" {
-		secretKey = Base64ToBytes(appKey)
+		secretKey = decodeBase64NoLog(appKey)
 	}
 
 	if clientId == "" {
@@ -348,9 +412,10 @@ func (c *SecretsManager) PrepareContext() *Context {
 		ClientId:        clientIdBytes,
 		ClientKey:       secretKey,
 	}
-	// Preserve Transport from existing context if it exists
+	// Preserve Transport and Sleep from existing context if it exists
 	if c.context != nil && *c.context != nil {
 		context.Transport = (*c.context).Transport
+		context.Sleep = (*c.context).Sleep
 	}
 	if c.context != nil {
 		*c.context = context
@@ -404,11 +469,40 @@ func (c *SecretsManager) encryptAndSignPayload(transmissionKey *TransmissionKey,
 		return nil, fmt.Errorf("error converting payload - unknown payload type for '%v'", v)
 	}
 
+	// Check the configuration and get the token before encrypting anything.
+	oidc, err := isOidcConfig(c.Config)
+	if err != nil {
+		return nil, err
+	}
+	oidcToken, oidcSource := "", ""
+	if oidc {
+		if err = validateOidcConfig(c.Config); err != nil {
+			return nil, err
+		}
+		if oidcToken, oidcSource, err = c.resolveOidcToken(); err != nil {
+			return nil, err
+		}
+	}
+
 	payloadBytes := StringToBytes(payloadJsonStr)
 
 	encryptedPayload, err := EncryptAesGcm(payloadBytes, transmissionKey.Key)
 	if err != nil {
 		return nil, errors.New("error encrypting the payload: " + err.Error())
+	}
+
+	if oidc {
+		// A federated client has no private key, so nothing is signed. The token is encrypted
+		// with this request's transmission key and never sent in the clear.
+		encryptedToken, err := EncryptAesGcm([]byte(oidcToken), transmissionKey.Key)
+		if err != nil {
+			return nil, errors.New("error encrypting the OIDC token")
+		}
+		return &EncryptedPayload{
+			EncryptedPayload: encryptedPayload,
+			Authorization:    "EncryptedBearer " + BytesToBase64(encryptedToken),
+			oidcTokenSource:  oidcSource,
+		}, nil
 	}
 
 	encryptedKey := transmissionKey.EncryptedKey
@@ -726,6 +820,9 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 		return nil, fmt.Errorf("unable to update folder - client Id is missing from the configuration")
 	}
 
+	// Classic subfolders stay AES-CBC (64-byte wrapped key) until CBC is retired. Do not switch
+	// this to AES-GCM: clients that read a 60-byte key under a classic parent as an NSF key,
+	// including Go 1.7.0 and Commander, cannot open the folder.
 	folderKey, _ := GetRandomBytes(32)
 	if encryptedFolderKey, err := EncryptAesCbc(folderKey, sharedFolderKey); err == nil {
 		payload.SharedFolderKey = BytesToUrlSafeStr(encryptedFolderKey)
@@ -745,20 +842,38 @@ func (c *SecretsManager) prepareCreateFolderPayload(createOptions CreateOptions,
 	return &payload, nil
 }
 
-func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte) (res *UpdateFolderPayload, err error) {
+// prepareUpdateFolderPayload writes folderData back with only the name replaced. The web vault keeps
+// more than the name there (the color), so a name-only write would erase it. Do not build the data
+// from the name alone, and do not log or return it in an error: it is folder metadata.
+func (c *SecretsManager) prepareUpdateFolderPayload(folderUid string, folderName string, folderKey []byte, useGcm bool, folderData map[string]interface{}) (res *UpdateFolderPayload, err error) {
 	payload := UpdateFolderPayload{
 		ClientVersion: keeperSecretsManagerClientId,
 		ClientId:      c.Config.Get(KEY_CLIENT_ID),
 		FolderUid:     folderUid,
 	}
 
-	keeperFolderName := map[string]interface{}{"name": folderName}
-	folderDataJson := DictToJson(keeperFolderName)
-	folderDataBytes := []byte(folderDataJson)
-	if encryptedFolderData, err := EncryptAesCbc(folderDataBytes, folderKey); err == nil {
+	// Copy so the caller's folder object keeps its own data.
+	keeperFolderData := make(map[string]interface{}, len(folderData)+1)
+	for key, value := range folderData {
+		keeperFolderData[key] = value
+	}
+	keeperFolderData["name"] = folderName
+	folderDataBytes, err := json.Marshal(keeperFolderData)
+	if err != nil {
+		return nil, fmt.Errorf("unable to update folder - folder data for %s cannot be serialized", folderUid)
+	}
+	// Use the same cipher the folder was created with (KSM-1064)
+	var encryptErr error
+	var encryptedFolderData []byte
+	if useGcm {
+		encryptedFolderData, encryptErr = EncryptAesGcm(folderDataBytes, folderKey)
+	} else {
+		encryptedFolderData, encryptErr = EncryptAesCbc(folderDataBytes, folderKey)
+	}
+	if encryptErr == nil {
 		payload.Data = BytesToUrlSafeStr(encryptedFolderData)
 	} else {
-		return nil, err
+		return nil, encryptErr
 	}
 
 	if strings.TrimSpace(payload.ClientId) == "" {
@@ -794,12 +909,16 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 		}
 	}
 
+	sleep := time.Sleep
+	if c.context != nil && *c.context != nil && (*c.context).Sleep != nil {
+		sleep = (*c.context).Sleep
+	}
+	throttleAttempt := 0
+	keyRotations := 0
+	oidcTokenSource := ""
+
 	for {
-		transmissionKeyId := strings.TrimSpace(c.Config.Get(KEY_SERVER_PUBLIC_KEY_ID))
-		if transmissionKeyId == "" {
-			transmissionKeyId = defaultKeeperServerPublicKeyId
-			c.Config.Set(KEY_SERVER_PUBLIC_KEY_ID, transmissionKeyId)
-		}
+		transmissionKeyId := c.serverPublicKeyId()
 
 		transmissionKey = c.GenerateTransmissionKey(transmissionKeyId)
 		if transmissionKey == nil {
@@ -811,11 +930,15 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 		}
 		encryptedPayloadAndSignature, err := c.encryptAndSignPayload(transmissionKey, payload)
 		if err != nil {
-			return nil, errors.New("error encrypting payload: " + err.Error())
+			return nil, fmt.Errorf("error encrypting payload: %w", err)
 		}
+		oidcTokenSource = encryptedPayloadAndSignature.oidcTokenSource
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
+			if errors.Is(err, errInvalidProxyURL) {
+				return nil, fmt.Errorf("error during POST request: %w", err)
+			}
 			if c.cache != nil && path == "get_secret" {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
 					klog.Warning(fmt.Sprintf("network error contacting Keeper API (%v); serving cached records", err))
@@ -854,13 +977,44 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 			break
 		}
 
+		// Throttle retry with exponential backoff + jitter. Detected before HandleHttpError so the
+		// existing key-rotation retry path is left untouched. The backend answers 429; 403 stays
+		// accepted because a second rate limiter may still use it. Do not narrow this to one status.
+		// Gated on the status so a response with any other status (e.g. 500/502) that carries a
+		// {"error":"throttled"} body is not mistaken for a throttle and retried.
+		if ksmRs.StatusCode == 429 || ksmRs.StatusCode == 403 {
+			if retryAfter, throttled := parseThrottle(ksmRs.Data); throttled {
+				if throttleAttempt >= maxThrottleRetries {
+					klog.Error(fmt.Sprintf("Request throttled; exhausted %d retries", maxThrottleRetries))
+					return nil, fmt.Errorf("POST Error: %w", ErrThrottled)
+				}
+				delay := throttleDelay(throttleAttempt, retryAfter)
+				klog.Warning(fmt.Sprintf("Request throttled (attempt %d/%d); retrying in %v",
+					throttleAttempt+1, maxThrottleRetries, delay))
+				sleep(delay)
+				throttleAttempt++
+				continue
+			}
+		}
+
 		// Handle the error. Handler will return a retry status if it is a recoverable error.
 		if retry, httpErr := c.HandleHttpError(ksmRs.HttpResponse, ksmRs.Data, err); !retry {
 			if httpErr == nil {
 				httpErr = errors.New("N/A")
 			}
+			var khe *KeeperHTTPError
+			if oidcTokenSource != "" && errors.As(httpErr, &khe) {
+				httpErr = &OidcRequestError{TokenSource: oidcTokenSource, Err: khe}
+			}
 			klog.Error("POST Error: " + httpErr.Error())
 			return nil, fmt.Errorf("POST Error: %w", httpErr)
+		}
+		// The only retry HandleHttpError asks for is a server key rotation. Stop if the server
+		// keeps asking, so a configuration that cannot keep the new key id does not loop forever.
+		keyRotations++
+		if keyRotations > maxKeyRotationRetries {
+			klog.Error(fmt.Sprintf("The server asked for a different public key %d times; giving up", keyRotations))
+			return nil, fmt.Errorf("POST Error: the server public key rotation did not complete after %d attempts", maxKeyRotationRetries)
 		}
 	}
 
@@ -888,7 +1042,11 @@ func (c *SecretsManager) PostFunction(
 	rq.Header.Set("Content-Length", fmt.Sprint(len(encryptedPayloadAndSignature.EncryptedPayload)))
 	rq.Header.Set("PublicKeyId", transmissionKey.PublicKeyId)
 	rq.Header.Set("TransmissionKey", BytesToBase64(transmissionKey.EncryptedKey))
-	rq.Header.Set("Authorization", fmt.Sprintf("Signature %s", BytesToBase64(encryptedPayloadAndSignature.Signature)))
+	if encryptedPayloadAndSignature.Authorization != "" {
+		rq.Header.Set("Authorization", encryptedPayloadAndSignature.Authorization)
+	} else {
+		rq.Header.Set("Authorization", fmt.Sprintf("Signature %s", BytesToBase64(encryptedPayloadAndSignature.Signature)))
+	}
 	// klog.Debug(rq.Header)
 
 	// Use Context.Transport for test mocking, otherwise use getTransport
@@ -896,7 +1054,11 @@ func (c *SecretsManager) PostFunction(
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, verifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, verifySslCerts)
+		if err != nil {
+			return NewKsmHttpResponse(0, nil, nil), err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -908,6 +1070,58 @@ func (c *SecretsManager) PostFunction(
 
 	rsBody, err := io.ReadAll(rs.Body)
 	return NewKsmHttpResponse(rs.StatusCode, rsBody, rs), err
+}
+
+// throttleJitter returns a jitter multiplier in [0, 0.25). One-sided so delay is always >= floor,
+// preventing a retry before the backend's 10s memcached window expires. Package var so tests can pin it.
+var throttleJitter = func() float64 { return rand.Float64() * 0.25 }
+
+// parseThrottle reports whether body is a backend throttle error (result_code/error == "throttled")
+// and returns its optional retry_after (seconds, >= 0). It returns (0, false) for any non-throttle
+// response (including non-JSON bodies) so the caller falls through to normal error handling.
+func parseThrottle(body []byte) (retryAfter float64, throttled bool) {
+	responseDict := JsonToDict(string(body))
+	if len(responseDict) == 0 {
+		return 0, false
+	}
+	rc, found := responseDict["result_code"]
+	if !found {
+		rc, found = responseDict["error"]
+	}
+	if !found || fmt.Sprintf("%v", rc) != "throttled" {
+		return 0, false
+	}
+	if ra, ok := responseDict["retry_after"]; ok {
+		switch v := ra.(type) {
+		case float64:
+			retryAfter = v
+		case string:
+			if f, err := strconv.ParseFloat(v, 64); err == nil {
+				retryAfter = f
+			}
+		}
+		if retryAfter < 0 {
+			retryAfter = 0
+		}
+	}
+	return retryAfter, true
+}
+
+// throttleDelay computes the backoff delay for a 0-based attempt: retry_after when provided (> 0),
+// otherwise exponential backoff (baseThrottleDelaySec * 2**attempt -> 11s, 22s, 44s, 88s, 176s).
+// A 0 to +25% jitter is applied (one-sided so delay is always >= floor).
+func throttleDelay(attempt int, retryAfter float64) time.Duration {
+	var sec float64
+	if retryAfter > 0 {
+		sec = retryAfter
+	} else {
+		sec = float64(baseThrottleDelaySec * (1 << uint(attempt)))
+	}
+	if sec > float64(maxThrottleDelaySec) {
+		sec = float64(maxThrottleDelaySec)
+	}
+	sec += sec * throttleJitter()
+	return time.Duration(sec * float64(time.Second))
 }
 
 func (c *SecretsManager) HandleHttpError(rs *http.Response, body []byte, httpError error) (retry bool, err error) {
@@ -962,8 +1176,29 @@ func (c *SecretsManager) HandleHttpError(rs *http.Response, body []byte, httpErr
 		if len(keyId) == 0 {
 			return false, &KeeperHTTPError{StatusCode: rs.StatusCode, ResultCode: rcStr, Message: "the public key is blank from the server"}
 		} else if _, found := keeperServerPublicKeys[keyId]; found {
-			if cfg := c.Config.Set(KEY_SERVER_PUBLIC_KEY_ID, keyId); len(cfg) > 0 {
+			before := strings.TrimSpace(c.Config.Get(KEY_SERVER_PUBLIC_KEY_ID))
+			cfg := c.Config.Set(KEY_SERVER_PUBLIC_KEY_ID, keyId)
+			if strings.TrimSpace(c.Config.Get(KEY_SERVER_PUBLIC_KEY_ID)) == keyId {
+				c.mu.Lock()
+				c.unsavedKeyId = nil
+				c.mu.Unlock()
 				// The only normal exit from this method
+				return true, nil
+			}
+			if c.IsOidcConfig() {
+				// A federated configuration is often mounted read-only (a Kubernetes Secret,
+				// for example). Keep the new key id in memory for this client.
+				c.mu.Lock()
+				c.unsavedKeyId = &unsavedServerKeyId{stored: before, rotated: keyId}
+				warn := !c.unsavedKeyIdWarned
+				c.unsavedKeyIdWarned = true
+				c.mu.Unlock()
+				if warn {
+					klog.Warning("WARNING: Could not save the serverPublicKeyId to the configuration. The SDK keeps the id in memory only.")
+				}
+				return true, nil
+			}
+			if len(cfg) > 0 {
 				return true, nil
 			}
 			// read-only or inaccessible configuration
@@ -983,11 +1218,24 @@ func (c *SecretsManager) HandleHttpError(rs *http.Response, body []byte, httpErr
 }
 
 func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, parent string) []byte {
+	// A server response whose parent links form a cycle never reaches a shared folder. Return nil
+	// the second time a parent comes up, so the caller skips the folder. The log line names the
+	// folder where the loop closes, so a cycle does not read like a missing parent. It holds a
+	// folder UID only.
+	visited := map[string]bool{}
 	for {
+		if visited[parent] {
+			klog.Warning("The parent links of folder " + parent + " form a cycle that never reaches a shared folder")
+			return nil
+		}
+		visited[parent] = true
 		parentFolderUid := ""
 		parentFolderParentUid := ""
 		for _, f := range responseFolders {
-			fmap := f.(map[string]interface{})
+			fmap, ok := f.(map[string]interface{})
+			if !ok {
+				continue
+			}
 			if iUid, found := fmap["folderUid"]; found && iUid != nil {
 				if fuid, ok := iUid.(string); ok && fuid == parent {
 					parentFolderUid = fuid
@@ -1014,54 +1262,123 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-func (c *SecretsManager) fetchAndDecryptFolders() (folders []*KeeperFolder, err error) {
-	folders = []*KeeperFolder{}
+type folderListing struct {
+	folders  []*KeeperFolder
+	metadata map[*KeeperFolder]map[string]interface{}
+}
+
+func (c *SecretsManager) getFolders(keepMetadata bool) (listing folderListing, err error) {
+	listing.folders = []*KeeperFolder{}
+	if keepMetadata {
+		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
+	}
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseBytes, err := c.PostQuery("get_folders", payload)
 	if err != nil {
-		return nil, err
+		return folderListing{}, err
 	}
 
 	decryptedResponseStr := BytesToString(decryptedResponseBytes)
 	decryptedResponseDict := JsonToDict(decryptedResponseStr)
 
-	appKey := Base64ToBytes(c.Config.Get(KEY_APP_KEY))
-	if len(appKey) == 0 {
-		return nil, errors.New("app key is missing from the storage")
+	var appKey []byte
+	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
+		clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
+		if len(clientKey) == 0 {
+			return folderListing{}, errors.New("client key is missing from the storage")
+		}
+		encryptedAppKeyText, ok := encryptedAppKey.(string)
+		if !ok {
+			return folderListing{}, errors.New("encryptedAppKey in the server response is not text")
+		}
+		encryptedMasterKey := decodeBase64NoLog(encryptedAppKeyText)
+		if appKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
+			if cfg := c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey)); len(cfg) < 1 {
+				klog.Error("failed to set the application key")
+			}
+			c.Config.Delete(KEY_CLIENT_KEY)
+		} else {
+			return folderListing{}, fmt.Errorf("failed to decrypt the application key: %w", err)
+		}
+		if ownerPubKey, found := decryptedResponseDict[string(KEY_OWNER_PUBLIC_KEY)]; found && ownerPubKey != nil {
+			if appOwnerPublicKey := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); appOwnerPublicKey != "" {
+				if cfg := c.Config.Set(KEY_OWNER_PUBLIC_KEY, appOwnerPublicKey); len(cfg) < 1 {
+					klog.Error("failed to set the app owner public key - file uploads and creating new records may fail")
+				}
+			}
+		}
+	} else {
+		appKey = decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
+		if len(appKey) == 0 {
+			return folderListing{}, errors.New("app key is missing from the storage")
+		}
 	}
 
 	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
 		if siFolders, ok := foldersResp.([]interface{}); ok {
 			for _, f := range siFolders {
-				fkey := []byte{}
-				fmap := f.(map[string]interface{})
-				if iParent, found := fmap["parent"]; found && iParent != nil {
-					if parent, ok := iParent.(string); ok && parent != "" {
-						sharedFolderKey := GetSharedFolderKey(folders, siFolders, parent)
-						sKey := fmap["folderKey"].(string)
-						if folderKey, err := DecryptAesCbc(UrlSafeStrToBytes(sKey), sharedFolderKey); err == nil {
+				func() {
+					fmap, ok := f.(map[string]interface{})
+					if !ok {
+						klog.Error("Folder skipped: the entry is not an object")
+						return
+					}
+					folderUid, _ := fmap["folderUid"].(string)
+					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
+					skip := func(reason string) {
+						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
+					}
+					defer func() {
+						if r := recover(); r != nil {
+							skip("an error while decrypting the folder")
+						}
+					}()
+
+					sKey, ok := fmap["folderKey"].(string)
+					if !ok {
+						skip("the folder key is missing or is not text")
+						return
+					}
+					fkey := []byte{}
+					useGcm := false
+					if iParent, found := fmap["parent"]; found && iParent != nil {
+						if parent, ok := iParent.(string); ok && parent != "" {
+							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
+							folderKeyBytes := decodeBase64NoLog(sKey)
+							// A wrapped AES-GCM subfolder key is 60 bytes.
+							// A wrapped AES-CBC subfolder key is 64 bytes.
+							if len(folderKeyBytes) == 60 {
+								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+									fkey = folderKey
+									useGcm = true
+								}
+							} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
+								fkey = folderKey
+							}
+						}
+					} else {
+						// no parent - use appKey to decrypt
+						if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
 							fkey = folderKey
 						}
 					}
-				} else {
-					// no parent - use appKey to decrypt
-					sKey := fmap["folderKey"].(string)
-					if folderKey, err := Decrypt(UrlSafeStrToBytes(sKey), appKey); err == nil {
-						fkey = folderKey
+					if len(fkey) == 0 {
+						skip("the folder key failed to decrypt")
+						return
 					}
-				}
-				if len(fkey) == 0 {
-					klog.Error("failed to decrypt the folder key")
-				}
 
-				folder := NewKeeperFolder(fmap, fkey)
-				if folder != nil {
-					folders = append(folders, folder)
-				}
+					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
+					if folder != nil {
+						listing.folders = append(listing.folders, folder)
+						if keepMetadata && metadata != nil {
+							listing.metadata[folder] = metadata
+						}
+					}
+				}()
 			}
 		} else {
 			klog.Error("folder JSON is in incorrect format")
@@ -1299,7 +1616,8 @@ func (c *SecretsManager) GetSecretsWithOptions(queryOptions QueryOptions) (recor
 }
 
 func (c *SecretsManager) GetFolders() ([]*KeeperFolder, error) {
-	return c.fetchAndDecryptFolders()
+	listing, err := c.getFolders(false)
+	return listing.folders, err
 }
 
 func (c *SecretsManager) GetSecretsByTitle(recordTitle string) (records []*Record, err error) {
@@ -1464,7 +1782,11 @@ func (c *SecretsManager) fileUpload(url, parameters string, successStatusCode in
 	if c.context != nil && *c.context != nil && (*c.context).Transport != nil {
 		tr = (*c.context).Transport
 	} else {
-		tr = getTransport(c.ProxyUrl, c.VerifySslCerts)
+		transport, err := getTransport(c.ProxyUrl, c.VerifySslCerts)
+		if err != nil {
+			return err
+		}
+		tr = transport
 	}
 	client := &http.Client{Transport: tr}
 
@@ -1680,28 +2002,38 @@ func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName st
 	return payload.FolderUid, nil
 }
 
-// UpdateFolder changes the folder metadata - currently folder name only
-// folders == nil will force downloading all folders metadata with every request
+func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
+	for _, fldr := range folders {
+		if fldr != nil && fldr.FolderUid == folderUid && len(fldr.FolderKey) > 0 {
+			return fldr, nil
+		}
+	}
+	return nil, errors.New("Unable to update folder - folder key for " + folderUid + " not found")
+}
+
+// UpdateFolder changes the folder name. It reads the current folder data before it sends the update.
+// If folders is not empty, it must contain the target folder and its key.
 func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*KeeperFolder) (err error) {
-	if len(folders) == 0 {
-		if folders, err = c.GetFolders(); err != nil {
+	if len(folders) > 0 {
+		if _, err := findFolderToUpdate(folders, folderUid); err != nil {
 			return err
 		}
 	}
 
-	folderKey := []byte{}
-	for _, fldr := range folders {
-		if fldr.FolderUid == folderUid {
-			folderKey = fldr.FolderKey
-			break
-		}
+	listing, err := c.getFolders(true)
+	if err != nil {
+		return err
+	}
+	folder, err := findFolderToUpdate(listing.folders, folderUid)
+	if err != nil {
+		return err
+	}
+	data := listing.metadata[folder]
+	if data == nil {
+		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
-	if len(folderKey) == 0 {
-		return errors.New("Unable to update folder - folder key for " + folderUid + " not found")
-	}
-
-	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folderKey)
+	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, data)
 	if err != nil {
 		return err
 	}
@@ -2541,14 +2873,22 @@ func getRawFieldValue(field map[string]interface{}) []interface{} {
 	return nil
 }
 
-func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
+var errInvalidProxyURL = errors.New("invalid proxy URL: expected the form scheme://[user:password@]host:port")
+
+// getTransport rejects an invalid explicit proxy URL. The error does not include the URL.
+func getTransport(proxyUrl string, VerifySslCerts bool) (*http.Transport, error) {
 	var transport *http.Transport
 
 	// If proxyUrl is provided, parse it and set Proxy
 	if proxyUrl != "" {
 		proxyURL, err := url.Parse(proxyUrl)
-		if err != nil {
-			klog.Error(fmt.Sprintf("Error parsing proxy URL: %s", err.Error()))
+		if err != nil || proxyURL.Hostname() == "" {
+			return nil, errInvalidProxyURL
+		}
+		switch proxyURL.Scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, errInvalidProxyURL
 		}
 		transport = &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
@@ -2567,5 +2907,5 @@ func getTransport(proxyUrl string, VerifySslCerts bool) *http.Transport {
 		transport.TLSClientConfig.InsecureSkipVerify = true
 	}
 
-	return transport
+	return transport, nil
 }

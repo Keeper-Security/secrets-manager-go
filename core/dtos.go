@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1079,10 +1080,32 @@ type KeeperFolder struct {
 	FolderUid string
 	ParentUid string
 	Name      string
+	UseGcm    bool
 }
 
-func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte) *KeeperFolder {
-	folder := KeeperFolder{FolderKey: folderKey}
+func decodeKeeperFolderData(raw []byte) map[string]interface{} {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// Keep the exact number text when a rename writes the data back.
+	decoder.UseNumber()
+	var data map[string]interface{}
+	if err := decoder.Decode(&data); err != nil {
+		return nil
+	}
+	// Permit only JSON whitespace after the object.
+	if len(bytes.Trim(raw[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return nil
+	}
+	return data
+}
+
+func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) *KeeperFolder {
+	folder, _ := newKeeperFolder(folderMap, folderKey, useGcm)
+	return folder
+}
+
+func newKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm bool) (*KeeperFolder, map[string]interface{}) {
+	folder := KeeperFolder{FolderKey: folderKey, UseGcm: useGcm}
+	var data map[string]interface{}
 	if key, found := folderMap["folderUid"]; found {
 		if val, ok := key.(string); ok {
 			folder.FolderUid = val
@@ -1095,24 +1118,37 @@ func NewKeeperFolder(folderMap map[string]interface{}, folderKey []byte) *Keeper
 	}
 	if key, found := folderMap["data"]; found {
 		if val, ok := key.(string); ok {
-			if folderNameJson, err := DecryptAesCbc(UrlSafeStrToBytes(val), folderKey); err == nil {
-				folderName := struct {
-					Name string `json:"name"`
-				}{}
-				if err := json.Unmarshal(folderNameJson, &folderName); err == nil {
-					folder.Name = folderName.Name
-				} else {
-					klog.Error("error parsing folder name for " + folder.FolderUid + ": " + err.Error())
-					return nil
+			// Root folders keep the existing CBC path (useGcm is always false there) -
+			// all current NSF roots have CBC-encrypted data.
+			var folderNameJson []byte
+			var decryptErr error
+			if useGcm {
+				folderNameJson, decryptErr = Decrypt(decodeBase64NoLog(val), folderKey)
+			} else {
+				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
+			}
+			if decryptErr == nil {
+				data = decodeKeeperFolderData(folderNameJson)
+				if data == nil {
+					klog.Error("error parsing folder name for " + folder.FolderUid)
+					return nil, nil
+				}
+				if rawName, found := data["name"]; found && rawName != nil {
+					name, isString := rawName.(string)
+					if !isString {
+						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
+						return nil, nil
+					}
+					folder.Name = name
 				}
 			} else {
-				klog.Error("error decrypting folder name for " + folder.FolderUid + ": " + err.Error())
-				return nil
+				klog.Error("error decrypting folder name for " + folder.FolderUid)
+				return nil, nil
 			}
 		}
 	}
 
-	return &folder
+	return &folder, data
 }
 
 type Folder struct {
@@ -1702,7 +1738,7 @@ func AddFileResponseFromJson(jsonData string) (*AddFileResponse, error) {
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing AddFileResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing AddFileResponse from JSON: %v", err)
 	}
 }
 
@@ -1723,7 +1759,7 @@ func DeleteSecretsResponseFromJson(jsonData string) (*DeleteSecretsResponse, err
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing DeleteSecretsResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing DeleteSecretsResponse from JSON: %v", err)
 	}
 }
 
@@ -1744,6 +1780,6 @@ func DeleteFoldersResponseFromJson(jsonData string) (*DeleteFoldersResponse, err
 	if err := json.Unmarshal(bytes, &res); err == nil {
 		return &res, nil
 	} else {
-		return nil, fmt.Errorf("Error deserializing DeleteFoldersResponse from JSON: " + err.Error())
+		return nil, fmt.Errorf("Error deserializing DeleteFoldersResponse from JSON: %v", err)
 	}
 }

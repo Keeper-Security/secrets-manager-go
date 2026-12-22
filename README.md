@@ -18,7 +18,7 @@ This library provides interface to Keeper Secrets Manager and can be used to acc
 - Regional token support (`US:`, `EU:`, `AU:`, `GOV:`, `JP:`, `CA:`)
 - Pluggable caching via the `ICache` interface
 - No external dependencies (Go standard library only)
-- Requires Go 1.16+
+- Requires Go 1.26+
 
 ## Obtain a One-Time Access Token
 Keeper Secrets Manager authenticates your API requests using advanced encryption that uses locally stored private key, device id and client id.
@@ -153,7 +153,46 @@ sm := ksm.NewSecretsManager(&ksm.ClientOptions{
 })
 ```
 
-If `ProxyUrl` is not set, the standard `HTTPS_PROXY` and `HTTP_PROXY` environment variables are honored automatically.
+An explicit `ProxyUrl` must include a hostname and one of these schemes: `http`, `https`, `socks5`, or `socks5h`.
+If you do not set `ProxyUrl`, the SDK uses the standard `HTTPS_PROXY` and `HTTP_PROXY` environment variables.
+
+### Federated (OIDC) clients
+
+A federated client has no private key. Keeper trusts tokens from one OIDC issuer, for one exact
+subject, instead. Examples are a GitHub Actions job or a Kubernetes ServiceAccount. The client's
+configuration has `"authType": "oauth"`, and each request carries a token from that issuer. Create
+the client in Keeper Commander with `secrets-manager client add --app <APP> --federated
+--oidc-issuer <ISS> --oidc-subject <SUB>`. It writes the configuration for you.
+
+The token's audience must be `https://<Keeper host>`, for example `https://keepersecurity.com`.
+Supply the token in one of these ways:
+
+- **`KSM_OIDC_TOKEN_FILE`** names a file that holds the token. The SDK reads the file before every
+  request, so a token that is rotated in place is picked up. A Kubernetes projected ServiceAccount
+  token is an example.
+- **`KSM_OIDC_TOKEN`** holds the token itself. The SDK reads it only when `KSM_OIDC_TOKEN_FILE` is
+  not set. If `KSM_OIDC_TOKEN_FILE` is set but the file can't be read, the SDK returns an error. It
+  does not fall back to `KSM_OIDC_TOKEN`.
+- **`ClientOptions.OidcTokenFunc`** is called before every request attempt, including retries.
+  `ClientOptions.OidcToken` takes a fixed token. Either option takes precedence over the environment.
+
+```go
+sm := ksm.NewSecretsManager(&ksm.ClientOptions{
+    Config: ksm.NewMemoryKeyValueStorage(os.Getenv("KSM_CONFIG")), // the federated config
+    OidcTokenFunc: func() (string, error) {
+        b, err := os.ReadFile("/var/run/secrets/keeper.security/oidc/token")
+        return string(b), err
+    },
+})
+records, err := sm.GetSecrets([]string{})
+```
+
+The token is encrypted with each request's transmission key and is never sent in the clear. The SDK
+never logs it. A token must be a signed JWT of at most 16384 characters. A server rejection returns
+an `*OidcRequestError`, which wraps the `*KeeperHTTPError` and names the token source.
+
+The configuration can be read-only, for example a mounted Secret. If the server moves the client to
+a different server key, the SDK keeps the new key id in memory and logs one warning.
 
 ## Adding more records or shared folders to the Application
 

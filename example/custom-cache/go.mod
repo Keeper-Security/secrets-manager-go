@@ -1,5 +1,5 @@
 module custom-cache-example
 
-go 1.16
+go 1.26
 
 require github.com/keeper-security/secrets-manager-go/core v1.7.0
