@@ -152,7 +152,7 @@ func TestGetFoldersFirstCallBindsAndFinishesBind(t *testing.T) {
 	}
 }
 
-// CreateFolder can use the folders from the first GetFolders call without another read.
+// CreateFolder can use the folders from the first GetFolders call after the bind.
 func TestWriteAfterFirstGetFoldersWorks(t *testing.T) {
 	defer ResetMockResponseQueue()
 	sm, _, f, _ := newJustBoundSM(t)

@@ -117,7 +117,7 @@ func requireNoFolderWrite(t *testing.T, server *folderWriteLookupServer, err err
 	if err == nil || (refusal != "" && err.Error() != refusal) {
 		t.Errorf("Expected the SDK to refuse the write. Got error %v.", err)
 	}
-	if len(server.folderCreates)+len(server.updates) != 0 {
+	if len(server.folderCreates)+len(server.updates)+len(server.deletes) != 0 {
 		t.Errorf("The SDK sent a write request. Got %v.", server.calls)
 	}
 }
@@ -277,8 +277,10 @@ func TestCreateFolderChecksDistinctSubfolder(t *testing.T) {
 				}
 				requireCbcFolderCreate(t, server, f, subUid)
 			} else {
-				requireFolderLookup(t, server, f.rootUid, subUid)
-				requireNoFolderWrite(t, server, err, createFolderRefused)
+				requireNoFolderWrite(t, server, err, "")
+				if len(server.getSecrets) != 0 {
+					t.Errorf("The SDK must reject an unlisted target before the type check. Got %v.", server.calls)
+				}
 			}
 			reads := 0
 			for _, call := range server.calls {
@@ -347,7 +349,9 @@ func TestCreateFolderChecksChildWithInvalidRootParent(t *testing.T) {
 			options := ksm.CreateOptions{FolderUid: f.rootUid, SubFolderUid: f.cbcUid}
 			_, err := sm.CreateFolder(options, lookupTestFolderName, nil)
 			requireNoFolderWrite(t, server, err, "")
-			requireFolderLookup(t, server, f.cbcUid)
+			if !slices.Equal(server.calls, []string{"get_folders"}) {
+				t.Errorf("Expected only get_folders. Got %v.", server.calls)
+			}
 		})
 	}
 }
@@ -404,11 +408,20 @@ func (c *folderWriteLookupCache) SaveCachedValue(data []byte) error {
 }
 
 func TestFolderWriteLookupDoesNotUseRecordCache(t *testing.T) {
-	for _, route := range []string{"create_folder", "update_folder"} {
+	for _, route := range []string{"create_folder", "update_folder", "delete_folder"} {
 		t.Run(route, func(t *testing.T) {
 			sm, server, f := newFolderWriteLookupSM(t)
 			root := paddedLookupRoot(t, f, f.rootKey, richFolderData)
-			setFoldersResponse(t, f, root)
+			damageResponse(t, f, func(_ map[string]interface{}, entries []interface{}) {
+				entries[rootEntry] = root
+			})
+			write := func() error {
+				if route == "delete_folder" {
+					_, err := sm.DeleteFolder([]string{f.cbcUid}, false)
+					return err
+				}
+				return runFolderWrite(sm, route, f.rootUid, nil)
+			}
 			server.secretResponse = lookupReply(t, map[string]interface{}{
 				"folderUid": f.rootUid,
 				"folderKey": root["folderKey"],
@@ -428,12 +441,12 @@ func TestFolderWriteLookupDoesNotUseRecordCache(t *testing.T) {
 				"folderUid": f.rootUid,
 				"data":      42,
 			})
-			requireNoFolderWrite(t, server, runFolderWrite(sm, route, f.rootUid, nil), "")
+			requireNoFolderWrite(t, server, write(), "")
 			requireFolderLookup(t, server, f.rootUid)
 
 			server.calls = nil
 			server.lookupError = errors.New("mock lookup failed")
-			requireNoFolderWrite(t, server, runFolderWrite(sm, route, f.rootUid, nil), "")
+			requireNoFolderWrite(t, server, write(), "")
 			if len(server.calls) == 0 || server.calls[len(server.calls)-1] != "get_secret" {
 				t.Errorf("Expected a fresh lookup. Got %v.", server.calls)
 			}

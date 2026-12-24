@@ -1,8 +1,7 @@
 package test
 
-// DeleteFolder sends only the folders that get_folders lists with a parent, which are the
-// subfolders of a shared folder. For every other UID it returns the status the server gives for a
-// shared folder or for an unknown folder, and sends nothing for it.
+// DeleteFolder sends only subfolders of confirmed classic shared folders.
+// It returns a local status for every other UID.
 
 import (
 	"fmt"
