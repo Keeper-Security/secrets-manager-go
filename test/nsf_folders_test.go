@@ -1,7 +1,6 @@
 package test
 
-// GetFolders(IncludeNsf()): NSF folders come from one unfiltered get_secret request, because
-// get_folders does not list them.
+// GetFoldersWithOptions(IncludeNsf()) uses an unfiltered get_secret request to find NSF folders.
 
 import (
 	"bytes"
@@ -13,6 +12,10 @@ import (
 
 	ksm "github.com/keeper-security/secrets-manager-go/core"
 )
+
+var _ interface {
+	GetFolders() ([]*ksm.KeeperFolder, error)
+} = (*ksm.SecretsManager)(nil)
 
 // driveServer serves the classic fixture for get_folders and a scripted get_secret response.
 type driveServer struct {
@@ -140,7 +143,7 @@ func TestGetFoldersIncludeNsfAddsNsfFolders(t *testing.T) {
 	sm, server, f := newDriveSM(t, func(f *foldersFixture) []interface{} {
 		return []interface{}{driveEntry(t, f, nsfUid, &name)}
 	})
-	folders, err := sm.GetFolders(ksm.IncludeNsf())
+	folders, err := sm.GetFoldersWithOptions(ksm.IncludeNsf())
 	if err != nil {
 		t.Fatalf("GetFolders failed: %v", err)
 	}
@@ -179,7 +182,8 @@ func TestGetFoldersWithoutOptionSendsNoGetSecret(t *testing.T) {
 	sm, server, _ := newDriveSM(t, func(f *foldersFixture) []interface{} {
 		return []interface{}{driveEntry(t, f, nsfUid, &name)}
 	})
-	folders, err := sm.GetFolders()
+	var getFolders func() ([]*ksm.KeeperFolder, error) = sm.GetFolders
+	folders, err := getFolders()
 	if err != nil {
 		t.Fatalf("GetFolders failed: %v", err)
 	}
@@ -197,7 +201,7 @@ func TestGetFoldersIncludeNsfReplacesRepeatedUid(t *testing.T) {
 	sm, _, f := newDriveSM(t, func(f *foldersFixture) []interface{} {
 		return []interface{}{driveEntry(t, f, f.gcmUid, &name)}
 	})
-	folders, err := sm.GetFolders(ksm.IncludeNsf())
+	folders, err := sm.GetFoldersWithOptions(ksm.IncludeNsf())
 	if err != nil {
 		t.Fatalf("GetFolders failed: %v", err)
 	}
@@ -221,7 +225,7 @@ func TestGetFoldersIncludeNsfKeepsFolderWithUnreadableData(t *testing.T) {
 	sm, _, _ := newDriveSM(t, func(f *foldersFixture) []interface{} {
 		return []interface{}{driveEntry(t, f, nsfUid, nil)}
 	})
-	folders, err := sm.GetFolders(ksm.IncludeNsf())
+	folders, err := sm.GetFoldersWithOptions(ksm.IncludeNsf())
 	if err != nil {
 		t.Fatalf("GetFolders failed: %v", err)
 	}

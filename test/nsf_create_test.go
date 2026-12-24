@@ -237,7 +237,7 @@ func TestCreateSecretFromNsfTemplateWritesDriveBody(t *testing.T) {
 	requireDriveBody(t, server.creates[0], nsfKey)
 }
 
-// CreateSecretWithRecordData already reads the folder from get_secret, so IsDrive picks the body.
+// CreateSecretWithRecordData can use an NSF folder that only get_secret lists.
 func TestCreateSecretWithRecordDataInNsfFolderWritesDriveBody(t *testing.T) {
 	name := "drive folder"
 	var nsfKey []byte
