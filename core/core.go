@@ -30,6 +30,7 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -861,7 +862,11 @@ func (c *SecretsManager) prepareDeleteFolderPayload(folderUids []string, forceDe
 	return &payload, nil
 }
 
-func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byte, err error) {
+func (c *SecretsManager) PostQuery(path string, payload interface{}) ([]byte, error) {
+	return c.postQuery(path, payload, true)
+}
+
+func (c *SecretsManager) postQuery(path string, payload interface{}, allowCache bool) (body []byte, err error) {
 	keeperServer := GetServerHostname(c.Hostname, c.Config)
 	url := fmt.Sprintf("https://%s/api/rest/sm/v1/%s", keeperServer, path)
 	var transmissionKey *TransmissionKey
@@ -900,7 +905,7 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
-			if c.cache != nil && path == "get_secret" {
+			if allowCache && c.cache != nil && path == "get_secret" {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
 					klog.Warning(fmt.Sprintf("network error contacting Keeper API (%v); serving cached records", err))
 					transmissionKey.Key = cachedData[:Aes256KeySize]
@@ -912,7 +917,7 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 			return nil, errors.New("error during POST request: " + err.Error())
 		}
 
-		if c.cache != nil && path == "get_secret" {
+		if allowCache && c.cache != nil && path == "get_secret" {
 			success := true
 			if ksmRs != nil && ksmRs.StatusCode == 200 {
 				data := make([]byte, 0, len(transmissionKey.Key)+len(ksmRs.Data))
@@ -1186,11 +1191,14 @@ func GetSharedFolderKey(folders []*KeeperFolder, responseFolders []interface{}, 
 	}
 }
 
-// fetchAndDecryptFolders reads get_folders. If parents is not nil, it receives one entry for each
-// folder entry of the response, also for a folder the SDK cannot decrypt, with the parent UID or an
-// empty string. The server sends a parent only for a subfolder of a shared folder. A folder with two
-// different parents gets an empty string, so no delete can reach it.
-func (c *SecretsManager) fetchAndDecryptFolders(parents map[string]string) (folders []*KeeperFolder, justBound bool, err error) {
+type folderParent struct {
+	uid     string
+	invalid bool
+}
+
+// fetchAndDecryptFolders reads get_folders. If parents is not nil, it also
+// collects the parent links of folders the SDK cannot decrypt.
+func (c *SecretsManager) fetchAndDecryptFolders(parents map[string]folderParent) (folders []*KeeperFolder, justBound bool, err error) {
 	folders = []*KeeperFolder{}
 	payload, err := c.prepareGetPayload(QueryOptions{})
 	if err != nil {
@@ -1250,9 +1258,13 @@ func (c *SecretsManager) fetchAndDecryptFolders(parents map[string]string) (fold
 					}
 					folderUid, _ := fmap["folderUid"].(string)
 					if parents != nil && folderUid != "" {
-						parent, _ := fmap["parent"].(string)
-						if seen, repeated := parents[folderUid]; repeated && seen != parent {
-							parent = ""
+						var parent folderParent
+						if raw := fmap["parent"]; raw != nil {
+							uid, isString := raw.(string)
+							parent = folderParent{uid: uid, invalid: !isString}
+						}
+						if previous, repeated := parents[folderUid]; repeated && (previous.invalid || previous.uid != parent.uid) {
+							parent.invalid = true
 						}
 						parents[folderUid] = parent
 					}
@@ -1559,16 +1571,21 @@ func IncludeNsf() GetFoldersOption {
 	return func(o *getFoldersOptions) { o.includeNsf = true }
 }
 
+func (c *SecretsManager) getFolderList(keepParents bool) (folders []*KeeperFolder, parents map[string]folderParent, err error) {
+	if keepParents {
+		parents = make(map[string]folderParent)
+	}
+	folders, justBound, err := c.fetchAndDecryptFolders(parents)
+	// The server needs a second request without the public key to finish the bind.
+	if err == nil && justBound {
+		clear(parents)
+		folders, _, err = c.fetchAndDecryptFolders(parents)
+	}
+	return folders, parents, err
+}
+
 func (c *SecretsManager) GetFolders(opts ...GetFoldersOption) ([]*KeeperFolder, error) {
-	folders, justBound, err := c.fetchAndDecryptFolders(nil)
-	if err != nil {
-		return nil, err
-	}
-	// The server finishes a bind only when the client sends one more request without its public
-	// key. Without it, a write right after a first GetFolders call is refused.
-	if justBound {
-		folders, _, err = c.fetchAndDecryptFolders(nil)
-	}
+	folders, _, err := c.getFolderList(false)
 	if err != nil {
 		return nil, err
 	}
@@ -1577,8 +1594,8 @@ func (c *SecretsManager) GetFolders(opts ...GetFoldersOption) ([]*KeeperFolder, 
 		opt(&options)
 	}
 	if options.includeNsf {
-		// get_folders does not list NSF folders. Only a get_secret response marks them, and
-		// that request downloads every record the application can access.
+		// get_folders does not mark NSF folders. This get_secret request also
+		// downloads all records the application can access.
 		resp, err := c.fetchAndDecryptSecrets(QueryOptions{})
 		if err != nil {
 			return nil, err
@@ -2091,38 +2108,42 @@ func (c *SecretsManager) CreateSecretWithRecordDataUidAndOptions(recUid string, 
 // createOptions.SubFolderUid could be many levels deep under its parent.
 // If SubFolderUid is empty - new folder is created under parent FolderUid
 func (c *SecretsManager) CreateFolder(createOptions CreateOptions, folderName string, folders []*KeeperFolder) (folderUid string, err error) {
-	if len(folders) == 0 {
-		if folders, err = c.GetFolders(); err != nil {
+	sharedUid := createOptions.FolderUid
+	if sharedUid == "" {
+		return "", errors.New("Unable to create folder - a shared folder UID is required")
+	}
+	uids := []string{sharedUid}
+	subUid := createOptions.SubFolderUid
+	if subUid != "" && subUid != sharedUid {
+		uids = append(uids, subUid)
+	}
+	if hasDriveFolder(folders, uids...) {
+		return "", errors.New(createFolderRefused)
+	}
+	// Read the current list to finish the bind or to find a missing subfolder.
+	// The get_secret response can omit a classic subfolder.
+	if len(folders) == 0 || strings.TrimSpace(c.Config.Get(KEY_APP_KEY)) == "" ||
+		(len(uids) == 2 && findKeeperFolder(folders, subUid) == nil) {
+		var parents map[string]folderParent
+		if folders, parents, err = c.getFolderList(len(uids) == 2); err != nil {
 			return "", err
 		}
-	}
-
-	// A folder that the server creates in an NSF folder is not shared to the application, so refuse
-	// before any write request. Only a folder list that marks NSF folders can trigger this, such as
-	// the result of GetFolders(IncludeNsf()): GetFolders() alone marks none.
-	targetUid := createOptions.SubFolderUid
-	if targetUid == "" {
-		targetUid = createOptions.FolderUid
-	}
-	for _, fldr := range folders {
-		if fldr != nil && fldr.IsDrive && (fldr.FolderUid == createOptions.FolderUid || fldr.FolderUid == targetUid) {
-			return "", errors.New(createFolderRefused)
+		// The list can omit a classic subfolder if the parse fails. The
+		// parent links can still confirm that it belongs to the shared root.
+		if len(uids) == 2 && findKeeperFolder(folders, subUid) == nil && isSubfolderOf(parents, subUid, sharedUid) {
+			uids = uids[:1]
 		}
 	}
-
-	folderKey := []byte{}
-	for _, fldr := range folders {
-		if fldr.FolderUid == createOptions.FolderUid {
-			folderKey = fldr.FolderKey
-			break
-		}
+	if err := c.requireClassicFolders(folders, createFolderRefused, uids...); err != nil {
+		return "", err
 	}
 
-	if len(folderKey) == 0 {
-		return "", errors.New("Unable to create folder - folder key for " + createOptions.FolderUid + " not found")
+	folder := findKeeperFolder(folders, sharedUid)
+	if folder == nil || len(folder.FolderKey) == 0 {
+		return "", errors.New("Unable to create folder - folder key for " + sharedUid + " not found")
 	}
 
-	payload, err := c.prepareCreateFolderPayload(createOptions, folderName, folderKey)
+	payload, err := c.prepareCreateFolderPayload(createOptions, folderName, folder.FolderKey)
 	if err != nil {
 		return "", err
 	}
@@ -2140,13 +2161,107 @@ const (
 	updateFolderRefused = "Unable to update folder - the SDK cannot update an NSF (Keeper Drive) folder."
 )
 
-func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
-	// The refusal comes first, so an NSF folder without data is refused and not reported as incomplete.
-	for _, fldr := range folders {
-		if fldr != nil && fldr.FolderUid == folderUid && fldr.IsDrive {
-			return nil, errors.New(updateFolderRefused)
+func hasDriveFolder(folders []*KeeperFolder, uids ...string) bool {
+	for _, folder := range folders {
+		if folder != nil && folder.IsDrive && slices.Contains(uids, folder.FolderUid) {
+			return true
 		}
 	}
+	return false
+}
+
+func findKeeperFolder(folders []*KeeperFolder, uid string) *KeeperFolder {
+	for _, folder := range folders {
+		if folder != nil && folder.FolderUid == uid {
+			return folder
+		}
+	}
+	return nil
+}
+
+func isSubfolderOf(parents map[string]folderParent, folderUid, sharedUid string) bool {
+	if root, found := parents[sharedUid]; !found || root.invalid || root.uid != "" {
+		return false
+	}
+	// A valid chain cannot have more links than entries in the map.
+	for remaining := len(parents); remaining > 0; remaining-- {
+		parent := parents[folderUid]
+		if parent.invalid || parent.uid == "" {
+			return false
+		}
+		if parent.uid == sharedUid {
+			return true
+		}
+		folderUid = parent.uid
+	}
+	return false
+}
+
+// requireClassicFolders checks folders whose type is not clear from get_folders.
+// That response lists classic subfolders with a parent. An NSF root uses AES-GCM,
+// but a classic root can use it too. A root with no metadata has no clear type.
+func (c *SecretsManager) requireClassicFolders(folders []*KeeperFolder, refusal string, uids ...string) error {
+	if hasDriveFolder(folders, uids...) {
+		return errors.New(refusal)
+	}
+	var pending []string
+	for _, uid := range uids {
+		folder := findKeeperFolder(folders, uid)
+		if folder == nil || folder.ParentUid == "" && (folder.UseGcm || folder.Data == nil) {
+			pending = append(pending, uid)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	payload, err := c.prepareGetPayload(QueryOptions{FoldersFilter: pending})
+	if err != nil {
+		return err
+	}
+	if payload.PublicKey != "" {
+		return errors.New("unable to check folder type: app key is missing from the storage")
+	}
+	// This read must be current. The get_secret cache has one slot for all filters.
+	body, err := c.postQuery("get_secret", payload, false)
+	if err != nil {
+		return fmt.Errorf("unable to check folder type: %w", err)
+	}
+
+	// Read the folder markers only. No record or folder key data is necessary.
+	var response struct {
+		Folders []struct {
+			UID  string          `json:"folderUid"`
+			Data json.RawMessage `json:"data"`
+		} `json:"folders"`
+	}
+	const invalidResponse = "invalid get_secret response when checking folder type"
+	if err := json.Unmarshal(body, &response); err != nil {
+		return errors.New(invalidResponse)
+	}
+	classic := make(map[string]bool, len(pending))
+	for _, entry := range response.Folders {
+		if !slices.Contains(pending, entry.UID) {
+			continue
+		}
+		var data string
+		if len(entry.Data) > 0 && json.Unmarshal(entry.Data, &data) != nil {
+			return errors.New(invalidResponse)
+		}
+		if data != "" {
+			return errors.New(refusal)
+		}
+		classic[entry.UID] = true
+	}
+	for _, uid := range pending {
+		if !classic[uid] {
+			return fmt.Errorf("unable to verify the type of folder %s", uid)
+		}
+	}
+	return nil
+}
+
+func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolder, error) {
 	for _, fldr := range folders {
 		if fldr != nil && fldr.FolderUid == folderUid && len(fldr.FolderKey) > 0 {
 			return fldr, nil
@@ -2155,32 +2270,33 @@ func findFolderToUpdate(folders []*KeeperFolder, folderUid string) (*KeeperFolde
 	return nil, errors.New("Unable to update folder - folder key for " + folderUid + " not found")
 }
 
-// UpdateFolder changes the folder metadata - currently folder name only
-// folders == nil will force downloading all folders metadata with every request
+// UpdateFolder changes the folder name. It reads the current folder data before it sends the update.
+// If folders is not empty, it must contain the target folder and its key.
 func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*KeeperFolder) (err error) {
-	if len(folders) == 0 {
-		if folders, err = c.GetFolders(); err != nil {
+	if hasDriveFolder(folders, folderUid) {
+		return errors.New(updateFolderRefused)
+	}
+	if folderUid == "" {
+		return errors.New("Unable to update folder - a folder UID is required")
+	}
+	if len(folders) > 0 {
+		if _, err := findFolderToUpdate(folders, folderUid); err != nil {
 			return err
 		}
 	}
-
+	if folders, err = c.GetFolders(); err != nil {
+		return err
+	}
+	if err := c.requireClassicFolders(folders, updateFolderRefused, folderUid); err != nil {
+		return err
+	}
 	folder, err := findFolderToUpdate(folders, folderUid)
 	if err != nil {
 		return err
 	}
 
-	// A supplied list can hold folders built by the caller, with no data. Read the folders once
-	// more and take the key, cipher and data from the result, so the rename cannot erase fields.
 	if folder.Data == nil {
-		if folders, err = c.GetFolders(); err != nil {
-			return err
-		}
-		if folder, err = findFolderToUpdate(folders, folderUid); err != nil {
-			return err
-		}
-		if folder.Data == nil {
-			return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
-		}
+		return errors.New("Unable to update folder - complete folder data for " + folderUid + " not found")
 	}
 
 	payload, err := c.prepareUpdateFolderPayload(folderUid, folderName, folder.FolderKey, folder.UseGcm, folder.Data)
@@ -2203,14 +2319,15 @@ func (c *SecretsManager) UpdateFolder(folderUid, folderName string, folders []*K
 // folder as NSF. When it ships, replace only this function with a check on that field. Do not widen
 // the filter to "send everything the SDK cannot prove is NSF": the server would then delete an NSF
 // folder that the SDK has no way to refuse.
-func splitDeleteTargets(folderUids []string, parents map[string]string) (allowed []string, local map[string]string) {
+func splitDeleteTargets(folderUids []string, parents map[string]folderParent) (allowed []string, local map[string]string) {
 	local = map[string]string{}
 	for _, uid := range folderUids {
-		if parents[uid] != "" {
+		parent, listed := parents[uid]
+		if !parent.invalid && parent.uid != "" {
 			allowed = append(allowed, uid)
 			continue
 		}
-		if _, listed := parents[uid]; listed {
+		if listed {
 			local[uid] = "access_denied: Folder [" + uid + "] is a shared folder and cannot be deleted"
 		} else {
 			local[uid] = "doesnt_exist: Folder [" + uid + "] is either not associated with this device, has already been deleted, or doesn't exist"
@@ -2237,17 +2354,9 @@ func (c *SecretsManager) DeleteFolder(folderUids []string, forceDeletion bool) (
 		return statuses, nil
 	}
 
-	parents := map[string]string{}
-	_, justBound, err := c.fetchAndDecryptFolders(parents)
+	_, parents, err := c.getFolderList(true)
 	if err != nil {
 		return statuses, err
-	}
-	if justBound {
-		// As in GetFolders: the server finishes a bind on the next read without the public key.
-		parents = map[string]string{}
-		if _, _, err = c.fetchAndDecryptFolders(parents); err != nil {
-			return statuses, err
-		}
 	}
 	allowed, local := splitDeleteTargets(folderUids, parents)
 	for uid, status := range local {

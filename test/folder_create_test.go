@@ -47,15 +47,18 @@ func createFolderRequest(t *testing.T, name string) (payload map[string]interfac
 	sharedFolderUid, _ := GetRandomUid()
 	folders := []*ksm.KeeperFolder{{FolderUid: sharedFolderUid, FolderKey: sharedFolderKey}}
 
+	lookup := NewMockResponse(nil, 200, nil)
+	lookup.AddFolder(sharedFolderUid, nil)
+	MockResponseQueue.AddMockResponse(lookup)
 	MockResponseQueue.AddMockResponse(NewMockResponse([]byte{}, 200, nil))
 	if _, err := sm.CreateFolder(ksm.CreateOptions{FolderUid: sharedFolderUid}, name, folders); err != nil {
 		t.Fatalf("CreateFolder failed: %v", err)
 	}
-	if len(capture.bodies) != 1 {
-		t.Fatalf("want 1 request, got %d", len(capture.bodies))
+	if len(capture.bodies) != 2 {
+		t.Fatalf("Expected a folder type check and a folder write. Got %d requests.", len(capture.bodies))
 	}
 
-	plain, err := ksm.Decrypt(capture.bodies[0], (*Ctx).TransmissionKey.Key)
+	plain, err := ksm.Decrypt(capture.bodies[1], (*Ctx).TransmissionKey.Key)
 	if err != nil {
 		t.Fatalf("cannot decrypt the request body: %v", err)
 	}
