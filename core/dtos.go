@@ -406,6 +406,7 @@ func NewRecordFromRecordDataWithUid(recordUid string, recordData *RecordCreate, 
 		recordType:     recordData.RecordType,
 		RawJson:        recordData.ToJson(),
 		RecordDict:     recordData.ToDict(),
+		IsDrive:        folder.IsDrive,
 	}
 }
 
@@ -949,6 +950,7 @@ func NewRecordClone(templateRecordUid string, records []*Record, newRecordUid st
 		recordType:     templateRecord.recordType,
 		RawJson:        templateRecord.RawJson,
 		RecordDict:     recordDictCopy,
+		IsDrive:        templateRecord.IsDrive,
 	}
 
 	return rec, nil
@@ -1033,6 +1035,7 @@ func NewRecord(templateRecordUid string, records []*Record, newRecordUid string)
 		recordType:     templateRecord.recordType,
 		RawJson:        rawJson,
 		RecordDict:     recordDictCopy,
+		IsDrive:        templateRecord.IsDrive,
 	}
 
 	return rec, nil
@@ -1263,6 +1266,7 @@ func (f *Folder) Records() []*Record {
 					}
 				}()
 				if record := NewRecordFromJson(r, f.key, f.uid); record != nil && record.Uid != "" {
+					record.IsDrive = f.IsDrive
 					records = append(records, record)
 				} else {
 					if uid, ok := r["recordUid"]; ok {

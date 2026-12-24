@@ -1538,6 +1538,38 @@ func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr 
 	recordsResp := decryptedResponseDict["records"]
 	foldersResp := decryptedResponseDict["folders"]
 
+	folderCount := 0
+	foldersByUid := make(map[string]*Folder)
+	if foldersResp != nil {
+		if folderEntries, ok := foldersResp.([]interface{}); ok {
+			folderCount = len(folderEntries)
+			for _, entry := range folderEntries {
+				func() {
+					folderMap, ok := entry.(map[string]interface{})
+					if !ok {
+						klog.Error("Folder skipped: the entry is not an object")
+						return
+					}
+					defer func() {
+						if r := recover(); r != nil {
+							uid, _ := folderMap["folderUid"].(string)
+							klog.Error(fmt.Sprintf("Folder %s skipped due to error: %v", uid, r))
+						}
+					}()
+					if folder := NewFolderFromJson(folderMap, secretKey); folder != nil {
+						folders = append(folders, folder)
+						// Use a readable NSF entry in place of a classic entry with the same UID.
+						if folder.uid != "" && len(folder.key) > 0 && (foldersByUid[folder.uid] == nil || folder.IsDrive) {
+							foldersByUid[folder.uid] = folder
+						}
+					}
+				}()
+			}
+		} else {
+			klog.Error("folder JSON is in incorrect format")
+		}
+	}
+
 	recordCount := 0
 	emptyInterfaceSlice := []interface{}{}
 	if recordsResp != nil {
@@ -1559,31 +1591,22 @@ func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr 
 						}
 					}()
 					recordMap := r.(map[string]interface{})
+					uid, _ := recordMap["folderUid"].(string)
+					folder := foldersByUid[strings.TrimSpace(uid)]
+					// Use an inner folder UID only if the record has a wrapped key.
+					if wrappedKey, _ := recordMap["recordKey"].(string); folder == nil && strings.TrimSpace(wrappedKey) != "" {
+						innerUid, _ := recordMap["innerFolderUid"].(string)
+						folder = foldersByUid[strings.TrimSpace(innerUid)]
+					}
 					decryptionKey := secretKey
 					recordFolderUid := ""
-					// Records in a shared folder carry a folderUid; their recordKey is
-					// encrypted with the folder key, not the app key.
-					if uid, ok := recordMap["folderUid"].(string); ok && strings.TrimSpace(uid) != "" {
-						recordFolderUid = uid
-						if fArray, ok := foldersResp.([]interface{}); ok {
-							for _, fRaw := range fArray {
-								if fMap, ok := fRaw.(map[string]interface{}); ok && fMap["folderUid"] == uid {
-									if keyEnc, ok := fMap["folderKey"].(string); ok && keyEnc != "" {
-										// Folder keys are transported AES-GCM-wrapped by the app key;
-										// the unwrapped folder key is then used for AES-CBC record decryption below.
-										if folderKey, err := Decrypt(Base64ToBytes(keyEnc), secretKey); err == nil {
-											decryptionKey = folderKey
-										} else {
-											klog.Error(fmt.Sprintf("Failed to decrypt folder key for folder %s: %v", uid, err))
-										}
-									}
-									break
-								}
-							}
-						}
+					if folder != nil {
+						decryptionKey = folder.key
+						recordFolderUid = folder.uid
 					}
 					record := NewRecordFromJson(recordMap, decryptionKey, recordFolderUid)
 					if record != nil && record.Uid != "" {
+						record.IsDrive = folder != nil && folder.IsDrive
 						records = append(records, record)
 					}
 				}()
@@ -1593,41 +1616,8 @@ func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr 
 		}
 	}
 
-	folderCount := 0
-	if foldersResp != nil {
-		if reflect.TypeOf(foldersResp) == reflect.TypeOf(emptyInterfaceSlice) {
-			for _, f := range foldersResp.([]interface{}) {
-				folderCount++
-				func() {
-					defer func() {
-						if r := recover(); r != nil {
-							if fMap, ok := f.(map[string]interface{}); ok {
-								if uid, ok := fMap["folderUid"]; ok {
-									klog.Error(fmt.Sprintf("Folder %s skipped due to error: %v", uid, r))
-								} else {
-									klog.Error(fmt.Sprintf("Folder skipped due to error: %v", r))
-								}
-							} else {
-								klog.Error(fmt.Sprintf("Folder skipped due to error: %v", r))
-							}
-						}
-					}()
-					folder := NewFolderFromJson(f.(map[string]interface{}), secretKey)
-					if folder != nil {
-						folderRecords := folder.Records()
-						if folder.IsDrive {
-							for _, r := range folderRecords {
-								r.IsDrive = true
-							}
-						}
-						records = append(records, folderRecords...)
-						folders = append(folders, folder)
-					}
-				}()
-			}
-		} else {
-			klog.Error("folder JSON is in incorrect format")
-		}
+	for _, folder := range folders {
+		records = append(records, folder.Records()...)
 	}
 
 	klog.Debug(fmt.Sprintf("Individual record count: %d", recordCount))
