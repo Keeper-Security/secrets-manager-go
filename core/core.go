@@ -1284,8 +1284,14 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool) (
 		return folderListing{}, false, err
 	}
 
-	decryptedResponseStr := BytesToString(decryptedResponseBytes)
-	decryptedResponseDict := JsonToDict(decryptedResponseStr)
+	var decryptedResponseDict map[string]interface{}
+	if finishBind {
+		if err := json.Unmarshal(decryptedResponseBytes, &decryptedResponseDict); err != nil || decryptedResponseDict == nil {
+			return folderListing{}, false, errors.New("invalid get_folders response while finishing the bind")
+		}
+	} else {
+		decryptedResponseDict = JsonToDict(BytesToString(decryptedResponseBytes))
+	}
 
 	var appKey []byte
 	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
@@ -1396,6 +1402,8 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool) (
 					}
 				}()
 			}
+		} else if finishBind {
+			return folderListing{}, false, errors.New("invalid get_folders response while finishing the bind")
 		} else {
 			klog.Error("folder JSON is in incorrect format")
 		}

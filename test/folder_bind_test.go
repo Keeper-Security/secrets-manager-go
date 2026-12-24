@@ -16,11 +16,12 @@ import (
 
 // bindServer plays the server side of a first-call bind for the folder fixture.
 type bindServer struct {
-	fixture      *foldersFixture
-	clientKey    []byte
-	repeatAppKey bool
-	getFolders   []map[string]interface{} // decrypted get_folders payloads, in order
-	bindFinished bool                     // set by the get_folders request that has no public key
+	fixture        *foldersFixture
+	clientKey      []byte
+	repeatAppKey   bool
+	finishResponse []byte                   // Replaces the second response when set.
+	getFolders     []map[string]interface{} // decrypted get_folders payloads, in order
+	bindFinished   bool                     // set by the get_folders request that has no public key
 }
 
 func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -55,9 +56,14 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 			response, _ = json.Marshal(resp)
 		} else {
 			s.bindFinished = true
+			if len(s.getFolders) == 2 && s.finishResponse != nil {
+				response = s.finishResponse
+			}
 		}
-		if body, err = ksm.EncryptAesGcm(response, key); err != nil {
-			return nil, err
+		if len(response) > 0 {
+			if body, err = ksm.EncryptAesGcm(response, key); err != nil {
+				return nil, err
+			}
 		}
 	case "create_folder":
 		if !s.bindFinished {
@@ -102,12 +108,22 @@ func requireBoundFolders(t *testing.T, folders []*ksm.KeeperFolder, f *foldersFi
 func TestGetFoldersFirstCallBindsAndFinishesBind(t *testing.T) {
 	defer ResetMockResponseQueue()
 	sm, config, f, server := newJustBoundSM(t)
+	var reply struct {
+		Folders []json.RawMessage `json:"folders"`
+	}
+	if err := json.Unmarshal(f.response, &reply); err != nil {
+		t.Fatal(err)
+	}
+	reply.Folders = reply.Folders[:1]
+	server.finishResponse, _ = json.Marshal(reply)
 
 	folders, err := sm.GetFolders()
 	if err != nil {
 		t.Fatalf("GetFolders as the first call failed: %v", err)
 	}
-	requireBoundFolders(t, folders, f)
+	if len(folders) != 1 || folders[0].FolderUid != f.rootUid {
+		t.Fatal("Expected only the root folder from the second response.")
+	}
 
 	if len(server.getFolders) != 2 {
 		t.Fatalf("want 2 get_folders requests, got %d", len(server.getFolders))
@@ -244,5 +260,43 @@ func TestGetFoldersReturnsAnErrorWhenTheBindDoesNotComplete(t *testing.T) {
 	}
 	if _, found := server.getFolders[1]["publicKey"]; found {
 		t.Fatal("The second request must not carry the public key.")
+	}
+}
+
+func TestGetFoldersValidatesBindResponse(t *testing.T) {
+	cases := []struct {
+		name      string
+		response  string
+		wantError bool
+	}{
+		{name: "empty body", wantError: true},
+		{name: "invalid JSON", response: `{"folders":`, wantError: true},
+		{name: "array", response: `[]`, wantError: true},
+		{name: "null", response: `null`, wantError: true},
+		{name: "folders is not an array", response: `{"folders":{}}`, wantError: true},
+		{name: "empty list", response: `{"folders":[]}`},
+		{name: "omitted folders", response: `{}`},
+		{name: "null folders", response: `{"folders":null}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer ResetMockResponseQueue()
+			sm, _, _, server := newJustBoundSM(t)
+			server.finishResponse = []byte(tc.response)
+
+			folders, err := sm.GetFolders()
+			if len(server.getFolders) != 2 {
+				t.Fatalf("Expected two requests. Got %d.", len(server.getFolders))
+			}
+			if tc.wantError {
+				if err == nil || err.Error() != "invalid get_folders response while finishing the bind" || folders != nil {
+					t.Fatalf("Expected a bind response error and no folder list. Got %d folders and error %v.", len(folders), err)
+				}
+				return
+			}
+			if err != nil || folders == nil || len(folders) != 0 {
+				t.Fatalf("Expected an empty folder list and no error. Got %d folders and error %v.", len(folders), err)
+			}
+		})
 	}
 }
