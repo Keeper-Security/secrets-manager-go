@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"crypto/aes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1083,6 +1084,31 @@ type KeeperFolder struct {
 	UseGcm    bool
 }
 
+// decryptRootFolderGcm reads root data with or without zero padding. The tag can
+// end in a zero byte. Check each length from the trimmed size to the full size.
+func decryptRootFolderGcm(data, key []byte) (plain []byte, err error) {
+	for n := len(bytes.TrimRight(data, "\x00")); n <= len(data); n++ {
+		if plain, err = Decrypt(data[:n], key); err == nil {
+			return plain, nil
+		}
+	}
+	return nil, err
+}
+
+// decryptRootFolderData tries AES-GCM first. Use the full data for AES-CBC
+// because classic root data can also end in a zero byte.
+func decryptRootFolderData(data, key []byte) (plain []byte, useGcm bool, err error) {
+	if plain, err = decryptRootFolderGcm(data, key); err == nil {
+		return plain, true, nil
+	}
+	// AES-CBC requires an IV and complete blocks.
+	if len(data) <= AesCbcNonceSize || (len(data)-AesCbcNonceSize)%aes.BlockSize != 0 {
+		return nil, false, errors.New("folder data is not AES-GCM or AES-CBC")
+	}
+	plain, err = DecryptAesCbc(data, key)
+	return plain, false, err
+}
+
 func decodeKeeperFolderData(raw []byte) map[string]interface{} {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	// Keep the exact number text when a rename writes the data back.
@@ -1118,28 +1144,41 @@ func newKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 	}
 	if key, found := folderMap["data"]; found {
 		if val, ok := key.(string); ok {
-			// Root folders keep the existing CBC path (useGcm is always false there) -
-			// all current NSF roots have CBC-encrypted data.
 			var folderNameJson []byte
 			var decryptErr error
-			if useGcm {
-				folderNameJson, decryptErr = Decrypt(decodeBase64NoLog(val), folderKey)
-			} else {
-				folderNameJson, decryptErr = DecryptAesCbc(decodeBase64NoLog(val), folderKey)
+			encrypted := decodeBase64NoLog(val)
+			switch {
+			case folder.ParentUid == "" && useGcm:
+				folderNameJson, decryptErr = decryptRootFolderGcm(encrypted, folderKey)
+			case folder.ParentUid == "":
+				folderNameJson, folder.UseGcm, decryptErr = decryptRootFolderData(encrypted, folderKey)
+			case useGcm:
+				folderNameJson, decryptErr = Decrypt(encrypted, folderKey)
+			default:
+				folderNameJson, decryptErr = DecryptAesCbc(encrypted, folderKey)
 			}
 			if decryptErr == nil {
+				rootGcm := folder.ParentUid == "" && folder.UseGcm
+				if rootGcm {
+					// The server can add zero padding before encryption.
+					folderNameJson = bytes.TrimRight(folderNameJson, "\x00")
+				}
 				data = decodeKeeperFolderData(folderNameJson)
 				if data == nil {
+					if rootGcm && !useGcm {
+						// Keep the detected root folder if the SDK cannot read its metadata.
+						return &folder, nil
+					}
 					klog.Error("error parsing folder name for " + folder.FolderUid)
 					return nil, nil
 				}
 				if rawName, found := data["name"]; found && rawName != nil {
-					name, isString := rawName.(string)
-					if !isString {
+					if name, ok := rawName.(string); ok {
+						folder.Name = name
+					} else if !rootGcm {
 						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
 						return nil, nil
 					}
-					folder.Name = name
 				}
 			} else {
 				klog.Error("error decrypting folder name for " + folder.FolderUid)

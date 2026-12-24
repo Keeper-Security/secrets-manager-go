@@ -293,9 +293,12 @@ func (c *SecretsManager) init() error {
 	}
 
 	if clientId != "" && !unboundToken {
-		klog.Debug("Already bound")
-		if c.Config.Get(KEY_CLIENT_KEY) != "" {
-			c.Config.Delete(KEY_CLIENT_KEY)
+		// Keep the client key if the app key is not in storage.
+		if strings.TrimSpace(c.Config.Get(KEY_APP_KEY)) != "" {
+			klog.Debug("Already bound")
+			if c.Config.Get(KEY_CLIENT_KEY) != "" {
+				c.Config.Delete(KEY_CLIENT_KEY)
+			}
 		}
 	} else {
 		existingSecretKey := c.LoadSecretKey()
@@ -898,9 +901,40 @@ func (c *SecretsManager) prepareDeleteFolderPayload(folderUids []string, forceDe
 	return &payload, nil
 }
 
-func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byte, err error) {
+type queryCacheMode uint8
+
+const (
+	queryCacheOff queryCacheMode = iota
+	queryCacheReadWrite
+	queryCacheDeferredWrite
+)
+
+func (c *SecretsManager) PostQuery(path string, payload interface{}) ([]byte, error) {
+	cacheMode := queryCacheReadWrite
+	if c.bindPending() {
+		switch path {
+		case "get_secret", "get_folders":
+			cacheMode = queryCacheOff
+		default:
+			if _, _, err := c.readResponse("get_folders", QueryOptions{}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return c.postQuery(path, payload, cacheMode)
+}
+
+func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode queryCacheMode) ([]byte, error) {
+	body, _, err := c.postQueryWithCache(path, payload, cacheMode)
+	return body, err
+}
+
+func (c *SecretsManager) postQueryWithCache(path string, payload interface{}, cacheMode queryCacheMode) (body, cacheEntry []byte, err error) {
 	keeperServer := GetServerHostname(c.Hostname, c.Config)
 	url := fmt.Sprintf("https://%s/api/rest/sm/v1/%s", keeperServer, path)
+	useCache := c.cache != nil && path == "get_secret"
+	readCache := useCache && cacheMode == queryCacheReadWrite
+	writeCache := useCache && cacheMode != queryCacheOff
 	var transmissionKey *TransmissionKey
 	var ksmRs *KsmHttpResponse
 	if c.context != nil { // context is used in tests only
@@ -922,7 +956,7 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 
 		transmissionKey = c.GenerateTransmissionKey(transmissionKeyId)
 		if transmissionKey == nil {
-			return nil, errors.New("error generating the transmission key")
+			return nil, nil, errors.New("error generating the transmission key")
 		}
 
 		if c.context != nil {
@@ -930,16 +964,16 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 		}
 		encryptedPayloadAndSignature, err := c.encryptAndSignPayload(transmissionKey, payload)
 		if err != nil {
-			return nil, fmt.Errorf("error encrypting payload: %w", err)
+			return nil, nil, fmt.Errorf("error encrypting payload: %w", err)
 		}
 		oidcTokenSource = encryptedPayloadAndSignature.oidcTokenSource
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
 			if errors.Is(err, errInvalidProxyURL) {
-				return nil, fmt.Errorf("error during POST request: %w", err)
+				return nil, nil, fmt.Errorf("error during POST request: %w", err)
 			}
-			if c.cache != nil && path == "get_secret" {
+			if readCache {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
 					klog.Warning(fmt.Sprintf("network error contacting Keeper API (%v); serving cached records", err))
 					transmissionKey.Key = cachedData[:Aes256KeySize]
@@ -948,33 +982,28 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 					break
 				}
 			}
-			return nil, errors.New("error during POST request: " + err.Error())
+			return nil, nil, errors.New("error during POST request: " + err.Error())
 		}
 
-		if c.cache != nil && path == "get_secret" {
-			success := true
-			if ksmRs != nil && ksmRs.StatusCode == 200 {
+		if ksmRs.StatusCode == 200 {
+			if writeCache {
 				data := make([]byte, 0, len(transmissionKey.Key)+len(ksmRs.Data))
 				data = append(data, transmissionKey.Key...)
 				data = append(data, ksmRs.Data...)
-				c.cache.SaveCachedValue(data)
-			} else {
-				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
-					transmissionKey.Key = cachedData[:Aes256KeySize]
-					data := cachedData[Aes256KeySize:]
-					ksmRs = NewKsmHttpResponse(200, data, nil)
+				if cacheMode == queryCacheDeferredWrite {
+					cacheEntry = data
 				} else {
-					success = false
+					c.cache.SaveCachedValue(data)
 				}
 			}
-			if success {
+			break
+		}
+		if readCache {
+			if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
+				transmissionKey.Key = cachedData[:Aes256KeySize]
+				ksmRs = NewKsmHttpResponse(200, cachedData[Aes256KeySize:], nil)
 				break
 			}
-		}
-
-		// If we are ok, then break out of the while loop
-		if ksmRs.StatusCode == 200 {
-			break
 		}
 
 		// Throttle retry with exponential backoff + jitter. Detected before HandleHttpError so the
@@ -986,7 +1015,7 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 			if retryAfter, throttled := parseThrottle(ksmRs.Data); throttled {
 				if throttleAttempt >= maxThrottleRetries {
 					klog.Error(fmt.Sprintf("Request throttled; exhausted %d retries", maxThrottleRetries))
-					return nil, fmt.Errorf("POST Error: %w", ErrThrottled)
+					return nil, nil, fmt.Errorf("POST Error: %w", ErrThrottled)
 				}
 				delay := throttleDelay(throttleAttempt, retryAfter)
 				klog.Warning(fmt.Sprintf("Request throttled (attempt %d/%d); retrying in %v",
@@ -1007,24 +1036,27 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) (body []byt
 				httpErr = &OidcRequestError{TokenSource: oidcTokenSource, Err: khe}
 			}
 			klog.Error("POST Error: " + httpErr.Error())
-			return nil, fmt.Errorf("POST Error: %w", httpErr)
+			return nil, nil, fmt.Errorf("POST Error: %w", httpErr)
 		}
 		// The only retry HandleHttpError asks for is a server key rotation. Stop if the server
 		// keeps asking, so a configuration that cannot keep the new key id does not loop forever.
 		keyRotations++
 		if keyRotations > maxKeyRotationRetries {
 			klog.Error(fmt.Sprintf("The server asked for a different public key %d times; giving up", keyRotations))
-			return nil, fmt.Errorf("POST Error: the server public key rotation did not complete after %d attempts", maxKeyRotationRetries)
+			return nil, nil, fmt.Errorf("POST Error: the server public key rotation did not complete after %d attempts", maxKeyRotationRetries)
 		}
 	}
 
 	if ksmRs != nil && len(ksmRs.Data) > 0 {
-		decryptedResponseBytes, err := Decrypt(ksmRs.Data, transmissionKey.Key)
-		return decryptedResponseBytes, err
+		body, err = Decrypt(ksmRs.Data, transmissionKey.Key)
+		if err != nil {
+			return body, nil, err
+		}
+		return body, cacheEntry, nil
 	}
 
 	// break out of the loop only on success - empty body/data is a valid response ex. for update
-	return []byte{}, err
+	return []byte{}, cacheEntry, err
 }
 
 func (c *SecretsManager) PostFunction(
@@ -1267,122 +1299,198 @@ type folderListing struct {
 	metadata map[*KeeperFolder]map[string]interface{}
 }
 
+func (c *SecretsManager) bindPending() bool {
+	return c.Config.Get(keyBindPending) == "true"
+}
+
+func (c *SecretsManager) saveBindKeys(encryptedAppKey interface{}, response map[string]interface{}) error {
+	text, ok := encryptedAppKey.(string)
+	if !ok {
+		return errors.New("encryptedAppKey in the server response is not text")
+	}
+	clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
+	if len(clientKey) == 0 {
+		return errors.New("client key is missing from the storage")
+	}
+	appKey, err := Decrypt(decodeBase64NoLog(text), clientKey)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt the application key: %w", err)
+	}
+	if len(appKey) == 0 {
+		return errors.New("the application key in the server response is empty")
+	}
+
+	// Save the pending state first. The server can complete the bind before
+	// the client receives the second response.
+	if !c.bindPending() {
+		c.Config.Set(keyBindPending, "true")
+		if !c.bindPending() {
+			return errors.New("failed to save the pending bind state")
+		}
+	}
+	if ownerPubKey := response[string(KEY_OWNER_PUBLIC_KEY)]; ownerPubKey != nil {
+		if key := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); key != "" {
+			if cfg := c.Config.Set(KEY_OWNER_PUBLIC_KEY, key); len(cfg) < 1 {
+				klog.Error("failed to set the app owner public key - file uploads and creating new records may fail")
+			}
+		}
+	}
+	c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey))
+	// Some storage implementations return the update even if the save fails.
+	if !bytes.Equal(decodeBase64NoLog(c.Config.Get(KEY_APP_KEY)), appKey) {
+		return errors.New("failed to save the application key")
+	}
+	c.Config.Delete(KEY_CLIENT_KEY)
+	return nil
+}
+
+// readResponse completes or resumes a bind before it returns response data.
+func (c *SecretsManager) readResponse(path string, options QueryOptions) (map[string]interface{}, []byte, error) {
+	finishBind := c.bindPending() && strings.TrimSpace(c.Config.Get(KEY_APP_KEY)) != ""
+	for {
+		payload, err := c.prepareGetPayload(options)
+		if err != nil {
+			return nil, nil, err
+		}
+		if finishBind && payload.PublicKey != "" {
+			return nil, nil, errors.New("cannot finish the bind: app key is missing from the storage")
+		}
+		cacheMode := queryCacheReadWrite
+		if finishBind {
+			cacheMode = queryCacheDeferredWrite
+		} else if payload.PublicKey != "" {
+			cacheMode = queryCacheOff
+		}
+		body, cacheEntry, err := c.postQueryWithCache(path, payload, cacheMode)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		var response map[string]interface{}
+		if path == "get_folders" || finishBind || payload.PublicKey != "" {
+			valid := json.Unmarshal(body, &response) == nil && response != nil
+			_, foldersAreArray := response["folders"].([]interface{})
+			valid = valid && (response["folders"] == nil || foldersAreArray)
+			if path == "get_secret" {
+				_, recordsAreArray := response["records"].([]interface{})
+				valid = valid && (response["records"] == nil || recordsAreArray)
+			}
+			if !valid {
+				if finishBind {
+					return nil, nil, fmt.Errorf("invalid %s response while finishing the bind", path)
+				}
+				return nil, nil, fmt.Errorf("invalid %s response", path)
+			}
+		} else {
+			response = JsonToDict(string(body))
+		}
+
+		if encryptedKey := response["encryptedAppKey"]; encryptedKey != nil && encryptedKey != "" {
+			if finishBind {
+				return nil, nil, errors.New("the application bind did not complete")
+			}
+			if err := c.saveBindKeys(encryptedKey, response); err != nil {
+				return nil, nil, err
+			}
+			finishBind = true
+			continue
+		}
+		appKey := decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
+		if len(appKey) == 0 {
+			return nil, nil, errors.New("app key is missing from the storage")
+		}
+		if finishBind {
+			c.Config.Delete(keyBindPending)
+			// Read the marker again because Delete does not report a save error.
+			if c.bindPending() {
+				return nil, nil, errors.New("failed to clear the pending bind state")
+			}
+			// Keep the cache unchanged until the SDK accepts the bind reply.
+			if cacheEntry != nil && c.cache != nil {
+				c.cache.SaveCachedValue(cacheEntry)
+			}
+		}
+		return response, appKey, nil
+	}
+}
+
 func (c *SecretsManager) getFolders(keepMetadata bool) (listing folderListing, err error) {
+	response, appKey, err := c.readResponse("get_folders", QueryOptions{})
+	if err != nil {
+		return folderListing{}, err
+	}
+	responseFolders, _ := response["folders"].([]interface{})
+
 	listing.folders = []*KeeperFolder{}
 	if keepMetadata {
 		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
 	}
-	payload, err := c.prepareGetPayload(QueryOptions{})
-	if err != nil {
-		return folderListing{}, err
-	}
 
-	decryptedResponseBytes, err := c.PostQuery("get_folders", payload)
-	if err != nil {
-		return folderListing{}, err
-	}
-
-	decryptedResponseStr := BytesToString(decryptedResponseBytes)
-	decryptedResponseDict := JsonToDict(decryptedResponseStr)
-
-	var appKey []byte
-	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
-		clientKey := decodeBase64NoLog(c.Config.Get(KEY_CLIENT_KEY))
-		if len(clientKey) == 0 {
-			return folderListing{}, errors.New("client key is missing from the storage")
-		}
-		encryptedAppKeyText, ok := encryptedAppKey.(string)
-		if !ok {
-			return folderListing{}, errors.New("encryptedAppKey in the server response is not text")
-		}
-		encryptedMasterKey := decodeBase64NoLog(encryptedAppKeyText)
-		if appKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
-			if cfg := c.Config.Set(KEY_APP_KEY, BytesToBase64(appKey)); len(cfg) < 1 {
-				klog.Error("failed to set the application key")
+	for _, f := range responseFolders {
+		func() {
+			fmap, ok := f.(map[string]interface{})
+			if !ok {
+				klog.Error("Folder skipped: the entry is not an object")
+				return
 			}
-			c.Config.Delete(KEY_CLIENT_KEY)
-		} else {
-			return folderListing{}, fmt.Errorf("failed to decrypt the application key: %w", err)
-		}
-		if ownerPubKey, found := decryptedResponseDict[string(KEY_OWNER_PUBLIC_KEY)]; found && ownerPubKey != nil {
-			if appOwnerPublicKey := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); appOwnerPublicKey != "" {
-				if cfg := c.Config.Set(KEY_OWNER_PUBLIC_KEY, appOwnerPublicKey); len(cfg) < 1 {
-					klog.Error("failed to set the app owner public key - file uploads and creating new records may fail")
+			folderUid, _ := fmap["folderUid"].(string)
+			// Log the UID only. Do not log names, keys or decrypted data.
+			skip := func(reason string) {
+				klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					skip("an error while decrypting the folder")
+				}
+			}()
+
+			sKey, ok := fmap["folderKey"].(string)
+			if !ok {
+				skip("the folder key is missing or is not text")
+				return
+			}
+			var parent string
+			if parentValue := fmap["parent"]; parentValue != nil {
+				parent, ok = parentValue.(string)
+				if !ok {
+					skip("the folder parent is not text")
+					return
 				}
 			}
-		}
-	} else {
-		appKey = decodeBase64NoLog(c.Config.Get(KEY_APP_KEY))
-		if len(appKey) == 0 {
-			return folderListing{}, errors.New("app key is missing from the storage")
-		}
-	}
 
-	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
-		if siFolders, ok := foldersResp.([]interface{}); ok {
-			for _, f := range siFolders {
-				func() {
-					fmap, ok := f.(map[string]interface{})
-					if !ok {
-						klog.Error("Folder skipped: the entry is not an object")
-						return
+			fkey := []byte{}
+			useGcm := false
+			if parent == "" {
+				if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
+					fkey = folderKey
+				}
+			} else {
+				sharedFolderKey := GetSharedFolderKey(listing.folders, responseFolders, parent)
+				folderKeyBytes := decodeBase64NoLog(sKey)
+				// A wrapped AES-GCM subfolder key is 60 bytes.
+				// A wrapped AES-CBC subfolder key is 64 bytes.
+				if len(folderKeyBytes) == 60 {
+					if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+						fkey = folderKey
+						useGcm = true
 					}
-					folderUid, _ := fmap["folderUid"].(string)
-					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
-					skip := func(reason string) {
-						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
-					}
-					defer func() {
-						if r := recover(); r != nil {
-							skip("an error while decrypting the folder")
-						}
-					}()
-
-					sKey, ok := fmap["folderKey"].(string)
-					if !ok {
-						skip("the folder key is missing or is not text")
-						return
-					}
-					fkey := []byte{}
-					useGcm := false
-					if iParent, found := fmap["parent"]; found && iParent != nil {
-						if parent, ok := iParent.(string); ok && parent != "" {
-							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
-							folderKeyBytes := decodeBase64NoLog(sKey)
-							// A wrapped AES-GCM subfolder key is 60 bytes.
-							// A wrapped AES-CBC subfolder key is 64 bytes.
-							if len(folderKeyBytes) == 60 {
-								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
-									fkey = folderKey
-									useGcm = true
-								}
-							} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
-								fkey = folderKey
-							}
-						}
-					} else {
-						// no parent - use appKey to decrypt
-						if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
-							fkey = folderKey
-						}
-					}
-					if len(fkey) == 0 {
-						skip("the folder key failed to decrypt")
-						return
-					}
-
-					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
-					if folder != nil {
-						listing.folders = append(listing.folders, folder)
-						if keepMetadata && metadata != nil {
-							listing.metadata[folder] = metadata
-						}
-					}
-				}()
+				} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
+					fkey = folderKey
+				}
 			}
-		} else {
-			klog.Error("folder JSON is in incorrect format")
-		}
+			if len(fkey) == 0 {
+				skip("the folder key failed to decrypt")
+				return
+			}
+
+			folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
+			if folder != nil {
+				listing.folders = append(listing.folders, folder)
+				if keepMetadata && metadata != nil {
+					listing.metadata[folder] = metadata
+				}
+			}
+		}()
 	}
 
 	return
@@ -1391,49 +1499,10 @@ func (c *SecretsManager) getFolders(keepMetadata bool) (listing folderListing, e
 func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr *SecretsManagerResponse, err error) {
 	records := []*Record{}
 	folders := []*Folder{}
-	justBound := false
 
-	payload, err := c.prepareGetPayload(queryOptions)
+	decryptedResponseDict, secretKey, err := c.readResponse("get_secret", queryOptions)
 	if err != nil {
 		return nil, err
-	}
-
-	decryptedResponseBytes, err := c.PostQuery("get_secret", payload)
-	if err != nil {
-		return nil, err
-	}
-
-	decryptedResponseStr := BytesToString(decryptedResponseBytes)
-	decryptedResponseDict := JsonToDict(decryptedResponseStr)
-
-	var secretKey []byte
-	if encryptedAppKey, found := decryptedResponseDict["encryptedAppKey"]; found && encryptedAppKey != nil && fmt.Sprintf("%v", encryptedAppKey) != "" {
-		justBound = true
-		clientKey := UrlSafeStrToBytes(c.Config.Get(KEY_CLIENT_KEY))
-		if len(clientKey) == 0 {
-			return nil, errors.New("client key is missing from the storage")
-		}
-		encryptedMasterKey := UrlSafeStrToBytes(encryptedAppKey.(string))
-		if secretKey, err = Decrypt(encryptedMasterKey, clientKey); err == nil {
-			if cfg := c.Config.Set(KEY_APP_KEY, BytesToBase64(secretKey)); len(cfg) < 1 {
-				klog.Error("failed to set the application key")
-			}
-			c.Config.Delete(KEY_CLIENT_KEY)
-		} else {
-			return nil, fmt.Errorf("failed to decrypt the application key: %w", err)
-		}
-		if ownerPubKey, found := decryptedResponseDict[string(KEY_OWNER_PUBLIC_KEY)]; found && ownerPubKey != nil {
-			if appOwnerPublicKey := strings.TrimSpace(fmt.Sprintf("%v", ownerPubKey)); appOwnerPublicKey != "" {
-				if cfg := c.Config.Set(KEY_OWNER_PUBLIC_KEY, appOwnerPublicKey); len(cfg) < 1 {
-					klog.Error("failed to set the app owner public key - file uploads and creating new records may fail")
-				}
-			}
-		}
-	} else {
-		secretKey = Base64ToBytes(c.Config.Get(KEY_APP_KEY))
-		if len(secretKey) == 0 {
-			return nil, errors.New("app key is missing from the storage")
-		}
 	}
 
 	recordsResp := decryptedResponseDict["records"]
@@ -1531,15 +1600,13 @@ func (c *SecretsManager) fetchAndDecryptSecrets(queryOptions QueryOptions) (smr 
 	klog.Debug(fmt.Sprintf("Total record count: %d", len(records)))
 
 	smResponse := SecretsManagerResponse{
-		Records:   records,
-		Folders:   folders,
-		JustBound: justBound,
+		Records: records,
+		Folders: folders,
 	}
 
 	if appDataB64, found := decryptedResponseDict["appData"]; found && appDataB64 != nil && fmt.Sprintf("%v", appDataB64) != "" {
 		appDataBytes := UrlSafeStrToBytes(appDataB64.(string))
-		appKey := Base64ToBytes(c.Config.Get(KEY_APP_KEY))
-		if appDataJson, err := Decrypt(appDataBytes, appKey); err == nil {
+		if appDataJson, err := Decrypt(appDataBytes, secretKey); err == nil {
 			appData := AppData{}
 			if err := json.Unmarshal([]byte(appDataJson), &appData); err == nil {
 				smResponse.AppData = appData
@@ -1578,12 +1645,6 @@ func (c *SecretsManager) GetSecretsFullResponseWithOptions(queryOptions QueryOpt
 	recordsResp, err := c.fetchAndDecryptSecrets(queryOptions)
 	if err != nil {
 		return nil, err
-	}
-	if recordsResp.JustBound {
-		recordsResp, err = c.fetchAndDecryptSecrets(queryOptions)
-		if err != nil {
-			return nil, err
-		}
 	}
 
 	// Log warnings we got from the server
