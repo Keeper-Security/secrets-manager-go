@@ -89,19 +89,28 @@ func TestCreateInNsfSubfolderUsesSubfolderKey(t *testing.T) {
 	if server.creates[0]["subFolderUid"] != nsfUid {
 		t.Error("subFolderUid must be the NSF folder")
 	}
+	if len(server.getSecrets) != 0 {
+		t.Errorf("Expected no lookup for a known NSF target. Got %d.", len(server.getSecrets))
+	}
 }
 
 // A classic target keeps the classic body, so the Drive rule does not leak into classic folders.
 func TestCreateInClassicFolderKeepsClassicBody(t *testing.T) {
 	uid, _ := GetRandomUid()
 	key, _ := ksm.GetRandomBytes(32)
-	sm, server, _ := newDriveSM(t, func(f *foldersFixture) []interface{} { return nil })
+	sm, server, _ := newDriveSM(t, func(*foldersFixture) []interface{} {
+		return []interface{}{map[string]interface{}{"folderUid": uid}}
+	})
 	folders := []*ksm.KeeperFolder{{FolderUid: uid, FolderKey: key}}
 	if _, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(uid, ""), newCreateData(), folders); err != nil {
 		t.Fatalf("create failed: %v", err)
 	}
-	if folderKey, _ := server.creates[0]["folderKey"].(string); folderKey == "" {
-		t.Error("a classic body must have folderKey")
+	if len(server.getSecrets) != 1 || len(server.creates) != 1 {
+		t.Fatalf("Expected one folder lookup and one create request. Got %d and %d.", len(server.getSecrets), len(server.creates))
+	}
+	wrapped, _ := server.creates[0]["folderKey"].(string)
+	if recordKey, err := ksm.Decrypt(ksm.Base64ToBytes(wrapped), key); err != nil || len(recordKey) != 32 {
+		t.Fatal("The classic request must use the supplied shared folder key.")
 	}
 }
 
@@ -109,14 +118,21 @@ func TestCreateInClassicFolderKeepsClassicBody(t *testing.T) {
 // request, and the classic body.
 func TestCreateLookupSettledFolderSendsNoGetSecret(t *testing.T) {
 	sm, server, f := newDriveSM(t, func(f *foldersFixture) []interface{} { return nil })
-	if _, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(f.gcmUid, ""), newCreateData(), nil); err != nil {
-		t.Fatalf("create failed: %v", err)
+	for _, subfolder := range []string{"", f.gcmUid} {
+		if _, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(f.rootUid, subfolder), newCreateData(), nil); err != nil {
+			t.Fatalf("create failed: %v", err)
+		}
 	}
 	if len(server.getSecrets) != 0 {
 		t.Errorf("want no get_secret request, got %d", len(server.getSecrets))
 	}
-	if folderKey, _ := server.creates[0]["folderKey"].(string); folderKey == "" {
-		t.Error("a classic body must have folderKey")
+	if len(server.creates) != 2 {
+		t.Fatalf("Expected two create requests. Got %d.", len(server.creates))
+	}
+	for _, payload := range server.creates {
+		if folderKey, _ := payload["folderKey"].(string); folderKey == "" {
+			t.Error("a classic body must have folderKey")
+		}
 	}
 }
 

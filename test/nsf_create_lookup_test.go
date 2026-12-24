@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -89,6 +90,67 @@ func TestCreateLookupKeepsListedClassicFolderWithUnreadableKey(t *testing.T) {
 	wrapped, _ := server.creates[0]["folderKey"].(string)
 	if recordKey, err := ksm.Decrypt(ksm.Base64ToBytes(wrapped), key); err != nil || len(recordKey) != 32 {
 		t.Fatal("The classic request must use the key from get_folders.")
+	}
+}
+
+func TestRecordCreateChecksRootWithoutMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		listed    string
+		subfolder bool
+	}{
+		{name: "listed classic root", listed: "classic"},
+		{name: "listed NSF root", listed: "NSF"},
+		{name: "unlisted root"},
+		{name: "unlisted root with a known subfolder", subfolder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			driveKey := recordLookupKey(t)
+			sm, server, f := newDriveSM(t, func(f *foldersFixture) []interface{} {
+				damageResponse(t, f, func(_ map[string]interface{}, entries []interface{}) {
+					delete(entries[rootEntry].(map[string]interface{}), "data")
+				})
+				switch tc.listed {
+				case "classic":
+					return []interface{}{map[string]interface{}{"folderUid": f.rootUid}}
+				case "NSF":
+					return []interface{}{topLevelGcmFolder(t, f, f.rootUid, driveKey)}
+				default:
+					return []interface{}{}
+				}
+			})
+			target := ""
+			want := []interface{}{f.rootUid}
+			if tc.subfolder {
+				target = f.gcmUid
+				want = append(want, target)
+			}
+			_, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(f.rootUid, target), newCreateData(), nil)
+			if len(server.getSecrets) != 1 {
+				t.Fatalf("Expected one folder lookup. Got %d.", len(server.getSecrets))
+			}
+			filter, _ := server.getSecrets[0]["requestedFolders"].([]interface{})
+			if !slices.Equal(filter, want) {
+				t.Errorf("Expected the folder filter %v. Got %v.", want, filter)
+			}
+			if tc.listed == "" {
+				if err == nil || len(server.creates) != 0 {
+					t.Fatalf("Expected an error and no create request. Got error %v and %d requests.", err, len(server.creates))
+				}
+				return
+			}
+			if err != nil || len(server.creates) != 1 {
+				t.Fatalf("Expected one create request. Got error %v and %d requests.", err, len(server.creates))
+			}
+			if tc.listed == "NSF" {
+				requireDriveBody(t, server.creates[0], driveKey)
+			} else {
+				wrapped, _ := server.creates[0]["folderKey"].(string)
+				if recordKey, err := ksm.Decrypt(ksm.Base64ToBytes(wrapped), f.rootKey); err != nil || len(recordKey) != 32 {
+					t.Fatal("The classic request must use the key from get_folders.")
+				}
+			}
+		})
 	}
 }
 
@@ -177,15 +239,25 @@ func TestRecordCreateLookupUsesNoCache(t *testing.T) {
 }
 
 func TestRecordCreateLookupRejectsMalformedFolderList(t *testing.T) {
-	uid := ksm.GenerateUid()
-	key := recordLookupKey(t)
-	sm, server, _ := newDriveSM(t, func(f *foldersFixture) []interface{} {
-		setFoldersResponse(t, f, topLevelGcmFolder(t, f, uid, key))
-		return nil
-	})
-	server.secretResponse = []byte(`{"folders":{}}`)
-	if _, err := sm.CreateSecretWithRecordData("", uid, newCreateData()); err == nil || len(server.creates) != 0 {
-		t.Fatalf("Expected an error and no create request. Got error %v and %d requests.", err, len(server.creates))
+	for name, body := range map[string]string{
+		"non-array list": `{"folders":{}}`,
+		"non-object row": `{"folders":[false]}`,
+		"null row":       `{"folders":[null]}`,
+		"missing UID":    `{"folders":[{}]}`,
+		"non-text UID":   `{"folders":[{"folderUid":7,"data":"marker"}]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			uid := ksm.GenerateUid()
+			key := recordLookupKey(t)
+			sm, server, _ := newDriveSM(t, func(f *foldersFixture) []interface{} {
+				setFoldersResponse(t, f, topLevelGcmFolder(t, f, uid, key))
+				return nil
+			})
+			server.secretResponse = []byte(body)
+			if _, err := sm.CreateSecretWithRecordData("", uid, newCreateData()); err == nil || len(server.creates) != 0 {
+				t.Fatalf("Expected an error and no create request. Got error %v and %d requests.", err, len(server.creates))
+			}
+		})
 	}
 }
 

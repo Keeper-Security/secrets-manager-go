@@ -1823,9 +1823,10 @@ func mergeDriveFolders(folders []*KeeperFolder, responseFolders []*Folder) []*Ke
 }
 
 type recordWriteFolder struct {
-	key       []byte
-	isDrive   bool
-	checkType bool
+	key             []byte
+	isDrive         bool
+	typeUnconfirmed bool
+	gcmRoot         bool
 }
 
 // addRecordWriteFolder keeps the NSF entry, even if its key is not available.
@@ -1880,9 +1881,12 @@ func (c *SecretsManager) lookupRecordWriteFolders(uids []string) (map[string]rec
 			Key  json.RawMessage `json:"folderKey"`
 		}
 		if err := json.Unmarshal(raw, &entry); err != nil {
-			continue
+			return nil, errors.New(invalidResponse)
 		}
 		uid := strings.TrimSpace(entry.UID)
+		if uid == "" {
+			return nil, errors.New(invalidResponse)
+		}
 		if !slices.Contains(uids, uid) {
 			continue
 		}
@@ -1914,22 +1918,32 @@ func (c *SecretsManager) foldersForRecordWrite(folders []*KeeperFolder, folderUi
 	}
 
 	wanted := []string{folderUid}
+	targetUid := folderUid
 	if subFolderUid != "" && subFolderUid != folderUid {
+		targetUid = subFolderUid
 		wanted = append(wanted, subFolderUid)
 	}
 	resolved := make(map[string]recordWriteFolder, len(wanted))
 	for _, f := range folders {
 		if f != nil && slices.Contains(wanted, f.FolderUid) {
+			checkRoot := f.ParentUid == "" && !f.IsDrive
+			// UseGcm can be false when the root has no data. Only readable
+			// CBC data confirms a classic root.
 			addRecordWriteFolder(resolved, f.FolderUid, recordWriteFolder{
-				key:       f.FolderKey,
-				isDrive:   f.IsDrive,
-				checkType: f.ParentUid == "" && f.UseGcm && !f.IsDrive,
+				key:             f.FolderKey,
+				isDrive:         f.IsDrive,
+				typeUnconfirmed: checkRoot && (f.UseGcm || !f.hasData),
+				gcmRoot:         checkRoot && f.UseGcm,
 			})
 		}
 	}
+	// A known NSF target uses only its own key.
+	if target := resolved[targetUid]; target.isDrive && target.key != nil {
+		return resolved, nil
+	}
 	if !slices.ContainsFunc(wanted, func(uid string) bool {
 		folder := resolved[uid]
-		return folder.key == nil || folder.checkType
+		return folder.key == nil || folder.typeUnconfirmed
 	}) {
 		return resolved, nil
 	}
@@ -1942,14 +1956,16 @@ func (c *SecretsManager) foldersForRecordWrite(folders []*KeeperFolder, folderUi
 		if entry, listed := live[uid]; listed {
 			// A listed classic folder can use the key from get_folders if
 			// its live key is missing. An NSF entry must use its own key.
-			if entry.isDrive || (!folder.isDrive && (entry.key != nil || folder.key == nil)) {
+			if entry.isDrive || !folder.isDrive {
+				if !entry.isDrive && entry.key == nil {
+					entry.key = folder.key
+				}
 				resolved[uid] = entry
 			}
-		} else if folder.checkType {
+		} else if folder.gcmRoot {
 			// get_secret lists empty classic roots but not empty NSF
 			// roots. An unlisted AES-GCM root is an empty NSF folder.
-			folder.isDrive = true
-			resolved[uid] = folder
+			resolved[uid] = recordWriteFolder{key: folder.key, isDrive: true}
 		}
 	}
 	return resolved, nil
@@ -1968,15 +1984,25 @@ func findWriteFolder(folders map[string]recordWriteFolder, folderUid, subFolderU
 	notFound := func(uid string) error {
 		return fmt.Errorf("unable to create record - folder key for %s not found", uid)
 	}
-	if target := folders[targetUid]; target.isDrive {
+	unconfirmed := func(uid string) error {
+		return fmt.Errorf("unable to create record - cannot confirm the type of folder %s", uid)
+	}
+	target := folders[targetUid]
+	if target.isDrive {
 		if target.key == nil {
 			return false, nil, notFound(targetUid)
 		}
 		return true, target.key, nil
 	}
+	if target.typeUnconfirmed {
+		return false, nil, unconfirmed(targetUid)
+	}
 	shared := folders[folderUid]
 	if shared.key == nil {
 		return false, nil, notFound(folderUid)
+	}
+	if shared.typeUnconfirmed {
+		return false, nil, unconfirmed(folderUid)
 	}
 	if shared.isDrive {
 		// An NSF folder holds only NSF folders, so the target is an NSF folder that the lookup did not find.
@@ -2179,6 +2205,8 @@ func (c *SecretsManager) fileUpload(url, parameters string, successStatusCode in
 	return nil
 }
 
+// DeleteSecrets deletes records with the given UIDs. A UID can have more than
+// one result. The status for that UID shows a failure if the server reports one.
 func (c *SecretsManager) DeleteSecrets(recordUids []string) (statuses map[string]string, err error) {
 	statuses = map[string]string{}
 	if len(recordUids) == 0 {
@@ -2202,6 +2230,9 @@ func (c *SecretsManager) DeleteSecrets(recordUids []string) (statuses map[string
 		}
 		if dsr != nil && len(dsr.Records) > 0 {
 			for _, v := range dsr.Records {
+				if _, reported := statuses[v.RecordUid]; reported && v.ResponseCode == "ok" {
+					continue
+				}
 				message := v.ResponseCode
 				if v.ErrorMessage != "" {
 					message += ": " + v.ErrorMessage
