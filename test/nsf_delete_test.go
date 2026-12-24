@@ -65,6 +65,37 @@ func TestDeleteFolderSendsNothingWithoutSubfolders(t *testing.T) {
 	}
 }
 
+func TestDeleteFolderChecksTypeOfRequestedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		listed     bool
+		data       string
+		wantStatus func(string) string
+	}{
+		{"classic", true, "", sharedFolderStatus},
+		{"NSF", true, "opaque", unknownFolderStatus},
+		{"unknown", false, "", unknownFolderStatus},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, server, f := newFolderWriteLookupSM(t)
+			setFoldersResponse(t, f, paddedLookupRoot(t, f, f.rootKey, `{"name":"root"}`))
+			server.secretResponse = lookupReply(t)
+			if tc.listed {
+				server.secretResponse = lookupReply(t, map[string]interface{}{"folderUid": f.rootUid, "data": tc.data})
+			}
+
+			statuses, err := sm.DeleteFolder([]string{f.rootUid}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireFolderLookup(t, server, f.rootUid)
+			if len(server.deletes) != 0 || statuses[f.rootUid] != tc.wantStatus(f.rootUid) {
+				t.Errorf("Expected a local result for the root. Got %v. Requests: %v.", statuses, server.calls)
+			}
+		})
+	}
+}
+
 // A list of subfolders only goes to the server whole, with forceDeletion kept.
 func TestDeleteFolderPassesSubfoldersThrough(t *testing.T) {
 	sm, server, f := newDriveSM(t, func(f *foldersFixture) []interface{} { return nil })

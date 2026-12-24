@@ -32,6 +32,60 @@ func TestCreateFolderChecksCurrentRootWithSuppliedFolders(t *testing.T) {
 	}
 }
 
+func TestCreateFolderKeepsRootKeyWithoutData(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		data       interface{}
+		wantCreate bool
+	}{
+		{name: "omitted", wantCreate: true},
+		{name: "empty", data: "", wantCreate: true},
+		{name: "unreadable", data: "AQ"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sm, server, f := newFolderWriteLookupSM(t)
+			folders, err := sm.GetFolders()
+			if err != nil || findFolder(folders, f.rootUid) == nil {
+				t.Fatalf("Cannot read the initial folder list. Error: %v.", err)
+			}
+			server.calls = nil
+			damageResponse(t, f, func(_ map[string]interface{}, entries []interface{}) {
+				root := entries[rootEntry].(map[string]interface{})
+				if tc.data == nil {
+					delete(root, "data")
+				} else {
+					root["data"] = tc.data
+				}
+			})
+			server.secretResponse = lookupReply(t, map[string]interface{}{"folderUid": f.rootUid})
+
+			options := ksm.CreateOptions{FolderUid: f.rootUid}
+			_, err = sm.CreateFolder(options, lookupTestFolderName, folders)
+			requireFolderLookup(t, server, f.rootUid)
+			if !tc.wantCreate {
+				requireNoFolderWrite(t, server, err, "")
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireCbcFolderCreate(t, server, f, "")
+		})
+	}
+}
+
+func TestUpdateFolderRequiresDataToRenameRoot(t *testing.T) {
+	sm, server, f := newFolderWriteLookupSM(t)
+	damageResponse(t, f, func(_ map[string]interface{}, entries []interface{}) {
+		entries[rootEntry].(map[string]interface{})["data"] = ""
+	})
+	server.secretResponse = lookupReply(t, map[string]interface{}{"folderUid": f.rootUid})
+
+	err := sm.UpdateFolder(f.rootUid, lookupTestFolderName, nil)
+	requireNoFolderWrite(t, server, err, "Unable to update folder - complete folder data for "+f.rootUid+" not found")
+	requireFolderLookup(t, server, f.rootUid)
+}
+
 func TestCreateFolderRequiresTargetUnderSelectedRoot(t *testing.T) {
 	sm, server, f := newFolderWriteLookupSM(t)
 	otherUid, _ := GetRandomUid()
@@ -178,7 +232,7 @@ func TestDeleteFolderKeepsOnlySubfoldersOfConfirmedRoots(t *testing.T) {
 		map[string]interface{}{"folderUid": gcmRoot},
 	)
 
-	statuses, err := sm.DeleteFolder([]string{driveChild, f.cbcUid, f.rootUid, gcmChild, drivePeer, f.gcmUid}, false)
+	statuses, err := sm.DeleteFolder([]string{driveChild, f.cbcUid, f.rootUid, gcmChild, driveRoot, gcmRoot, drivePeer, f.gcmUid}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,7 +243,9 @@ func TestDeleteFolderKeepsOnlySubfoldersOfConfirmedRoots(t *testing.T) {
 	}
 	wantStatuses := map[string]string{
 		driveChild: unknownFolderStatus(driveChild),
+		driveRoot:  unknownFolderStatus(driveRoot),
 		drivePeer:  unknownFolderStatus(drivePeer),
+		gcmRoot:    sharedFolderStatus(gcmRoot),
 		f.rootUid:  sharedFolderStatus(f.rootUid),
 		f.cbcUid:   "ok",
 		f.gcmUid:   "ok",

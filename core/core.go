@@ -1455,7 +1455,7 @@ func (c *SecretsManager) readResponse(path string, options QueryOptions) (map[st
 }
 
 // fetchAndDecryptFolders reads get_folders. If parents is not nil, it also
-// collects the parent links of folders the SDK cannot decrypt.
+// collects parent links and keeps root keys for folder writes.
 func (c *SecretsManager) fetchAndDecryptFolders(keepMetadata bool, parents map[string]folderParent) (listing folderListing, err error) {
 	response, appKey, err := c.readResponse("get_folders", QueryOptions{})
 	if err != nil {
@@ -1529,6 +1529,12 @@ func (c *SecretsManager) fetchAndDecryptFolders(keepMetadata bool, parents map[s
 			}
 			if len(fkey) == 0 {
 				skip("the folder key failed to decrypt")
+				return
+			}
+
+			if data, ok := fmap["data"].(string); parents != nil && parent.uid == "" && ok && data == "" {
+				// Keep the root key without metadata. Confirm the type with get_secret before a write.
+				listing.folders = append(listing.folders, &KeeperFolder{FolderUid: folderUid, FolderKey: fkey})
 				return
 			}
 
@@ -2516,7 +2522,7 @@ func (c *SecretsManager) splitDeleteTargets(folderUids []string, folders []*Keep
 		}
 		root := folderRootUid(parents, uid)
 		rootOf[uid] = root
-		if root != "" && root != uid {
+		if root != "" {
 			roots = append(roots, root)
 		}
 	}
@@ -2529,12 +2535,12 @@ func (c *SecretsManager) splitDeleteTargets(folderUids []string, folders []*Keep
 	for _, uid := range folderUids {
 		root := rootOf[uid]
 		switch {
-		case root != "" && root == uid:
-			local[uid] = "access_denied: Folder [" + uid + "] is a shared folder and cannot be deleted"
-		case kinds[root] == folderRootClassic:
-			allowed = append(allowed, uid)
-		default:
+		case kinds[root] != folderRootClassic:
 			local[uid] = "doesnt_exist: Folder [" + uid + "] is either not associated with this device, has already been deleted, or doesn't exist"
+		case root == uid:
+			local[uid] = "access_denied: Folder [" + uid + "] is a shared folder and cannot be deleted"
+		default:
+			allowed = append(allowed, uid)
 		}
 	}
 	return allowed, local, nil
@@ -2549,7 +2555,8 @@ func (c *SecretsManager) splitDeleteTargets(folderUids []string, folders []*Keep
 // will not result in error.
 //
 // The SDK deletes only subfolders of confirmed classic shared folders.
-// It returns access_denied for listed roots and doesnt_exist for folders it cannot verify.
+// It returns access_denied for confirmed classic roots.
+// It returns doesnt_exist for NSF folders and folders it cannot verify.
 // If a read fails, DeleteFolder returns the error and deletes nothing.
 func (c *SecretsManager) DeleteFolder(folderUids []string, forceDeletion bool) (statuses map[string]string, err error) {
 	statuses = map[string]string{}
