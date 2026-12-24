@@ -263,7 +263,25 @@ func TestGetFoldersReturnsAnErrorWhenTheBindDoesNotComplete(t *testing.T) {
 	}
 }
 
-func TestGetFoldersValidatesBindResponse(t *testing.T) {
+func TestGetFoldersRejectsInvalidFirstBindResponse(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, f, server := newJustBoundSM(t)
+	clientKey := config.Get(ksm.KEY_CLIENT_KEY)
+	f.response = []byte(`{"folders":{}}`)
+
+	folders, err := sm.GetFolders()
+	if err == nil || err.Error() != "invalid get_folders response" || folders != nil {
+		t.Fatalf("Expected a response error and no folder list. Got %d folders and error %v.", len(folders), err)
+	}
+	if len(server.getFolders) != 1 {
+		t.Fatalf("Expected one request. Got %d.", len(server.getFolders))
+	}
+	if config.Get(ksm.KEY_APP_KEY) != "" || config.Get(ksm.KEY_CLIENT_KEY) != clientKey {
+		t.Fatal("The keys changed after the SDK received an invalid first bind response.")
+	}
+}
+
+func TestGetFoldersValidatesBindAndLaterResponses(t *testing.T) {
 	cases := []struct {
 		name      string
 		response  string
@@ -281,21 +299,30 @@ func TestGetFoldersValidatesBindResponse(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			defer ResetMockResponseQueue()
-			sm, _, _, server := newJustBoundSM(t)
+			sm, _, f, server := newJustBoundSM(t)
 			server.finishResponse = []byte(tc.response)
 
-			folders, err := sm.GetFolders()
+			checkResponse := func(wantError string) {
+				t.Helper()
+				folders, err := sm.GetFolders()
+				if tc.wantError {
+					if err == nil || err.Error() != wantError || folders != nil {
+						t.Fatalf("Expected %q and no folder list. Got %d folders and error %v.", wantError, len(folders), err)
+					}
+				} else if err != nil || folders == nil || len(folders) != 0 {
+					t.Fatalf("Expected an empty folder list and no error. Got %d folders and error %v.", len(folders), err)
+				}
+			}
+
+			checkResponse("invalid get_folders response while finishing the bind")
 			if len(server.getFolders) != 2 {
 				t.Fatalf("Expected two requests. Got %d.", len(server.getFolders))
 			}
-			if tc.wantError {
-				if err == nil || err.Error() != "invalid get_folders response while finishing the bind" || folders != nil {
-					t.Fatalf("Expected a bind response error and no folder list. Got %d folders and error %v.", len(folders), err)
-				}
-				return
-			}
-			if err != nil || folders == nil || len(folders) != 0 {
-				t.Fatalf("Expected an empty folder list and no error. Got %d folders and error %v.", len(folders), err)
+
+			f.response = server.finishResponse
+			checkResponse("invalid get_folders response")
+			if len(server.getFolders) != 3 {
+				t.Fatalf("Expected one more request. Got %d requests in total.", len(server.getFolders))
 			}
 		})
 	}
