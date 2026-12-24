@@ -6,6 +6,7 @@ package test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -16,12 +17,16 @@ import (
 
 // bindServer plays the server side of a first-call bind for the folder fixture.
 type bindServer struct {
-	fixture        *foldersFixture
-	clientKey      []byte
-	repeatAppKey   bool
-	finishResponse []byte                   // Replaces the second response when set.
-	getFolders     []map[string]interface{} // decrypted get_folders payloads, in order
-	bindFinished   bool                     // set by the get_folders request that has no public key
+	fixture             *foldersFixture
+	clientKey           []byte
+	repeatAppKey        bool
+	finishResponse      []byte
+	finishError         error
+	completeBeforeError bool
+	getFolders          []map[string]interface{}
+	getSecrets          []map[string]interface{}
+	writeCount          int
+	bindFinished        bool
 }
 
 func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -42,8 +47,12 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	status, body := 200, []byte{}
 	switch endpoint {
-	case "get_folders":
-		s.getFolders = append(s.getFolders, payload)
+	case "get_folders", "get_secret":
+		if endpoint == "get_folders" {
+			s.getFolders = append(s.getFolders, payload)
+		} else {
+			s.getSecrets = append(s.getSecrets, payload)
+		}
 		response := s.fixture.response
 		if publicKey, _ := payload["publicKey"].(string); s.repeatAppKey || publicKey != "" {
 			encryptedAppKey, err := ksm.EncryptAesGcm(s.fixture.appKey, s.clientKey)
@@ -55,8 +64,12 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 			resp["encryptedAppKey"] = ksm.BytesToUrlSafeStr(encryptedAppKey)
 			response, _ = json.Marshal(resp)
 		} else {
+			if s.finishError != nil {
+				s.bindFinished = s.bindFinished || s.completeBeforeError
+				return nil, s.finishError
+			}
 			s.bindFinished = true
-			if len(s.getFolders) == 2 && s.finishResponse != nil {
+			if len(s.getFolders)+len(s.getSecrets) == 2 && s.finishResponse != nil {
 				response = s.finishResponse
 			}
 		}
@@ -65,7 +78,8 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 				return nil, err
 			}
 		}
-	case "create_folder":
+	case "create_folder", "finalize_secret_update":
+		s.writeCount++
 		if !s.bindFinished {
 			status, body = 400, []byte(`{"error":"bad_request","message":"binding is not complete"}`)
 		}
@@ -166,12 +180,97 @@ func TestWriteAfterFirstGetFoldersWorks(t *testing.T) {
 	}
 }
 
-type appKeySaveRefusal struct {
-	ksm.IKeyValueStorage
+func TestFolderBindResumesBeforeWriteAfterRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		completed bool
+	}{
+		{name: "request did not reach the server"},
+		{name: "response was lost", completed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer ResetMockResponseQueue()
+			sm, config, _, server := newJustBoundSM(t)
+			server.finishError = errors.New("mock connection error")
+			server.completeBeforeError = tc.completed
+
+			if folders, err := sm.GetFolders(); err == nil || folders != nil {
+				t.Fatal("Expected the bind to fail without returning folders.")
+			}
+			if server.bindFinished != tc.completed || len(server.getFolders) != 2 {
+				t.Fatal("The bind requests did not reach the expected stage.")
+			}
+			if config.Get(ksm.KEY_APP_KEY) == "" || config.Get(ksm.KEY_CLIENT_KEY) != "" {
+				t.Fatal("The SDK did not save the app key and remove the client key.")
+			}
+
+			reloaded := ksm.NewMemoryKeyValueStorage(config.ReadStorage())
+			sm = ksm.NewSecretsManager(&ksm.ClientOptions{Config: reloaded}, Ctx)
+			if err := sm.CompleteTransaction("test-transaction", false); err == nil || server.writeCount != 0 {
+				t.Fatal("The SDK must not send a write if it cannot confirm the bind.")
+			}
+			server.finishError = nil
+			if err := sm.CompleteTransaction("test-transaction", false); err != nil {
+				t.Fatal(err)
+			}
+			if !server.bindFinished || server.writeCount != 1 || len(server.getFolders) != 4 {
+				t.Fatal("The SDK must confirm the bind before it sends the write.")
+			}
+			for _, request := range server.getFolders[1:] {
+				if _, found := request["publicKey"]; found {
+					t.Error("A request to finish the bind must not carry the public key.")
+				}
+			}
+			if err := sm.CompleteTransaction("test-transaction", false); err != nil || len(server.getFolders) != 4 {
+				t.Fatal("A completed bind must not add a request before the next write.")
+			}
+		})
+	}
 }
 
-func (s appKeySaveRefusal) Set(key ksm.ConfigKey, value interface{}) map[string]interface{} {
-	if key != ksm.KEY_APP_KEY {
+func TestRecordBindDoesNotUseTheOfflineCache(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, _, server := newJustBoundSM(t)
+	key, err := ksm.GetRandomBytes(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached, err := ksm.EncryptAesGcm([]byte(`{}`), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := &memCache{data: append(key, cached...)}
+	originalCache := bytes.Clone(cache.data)
+	sm.SetCache(cache)
+	server.finishError = errors.New("mock connection error")
+
+	if records, err := sm.GetSecrets(nil); err == nil || records != nil {
+		t.Fatal("The offline cache must not confirm a bind.")
+	}
+	if len(server.getSecrets) != 2 || !bytes.Equal(cache.data, originalCache) {
+		t.Fatal("The first reply must not replace the offline cache.")
+	}
+	sm = ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(config.ReadStorage())}, Ctx)
+	sm.SetCache(cache)
+	server.finishError = nil
+	if _, err := sm.GetSecrets(nil); err != nil || !server.bindFinished {
+		t.Fatalf("The record read did not resume the bind. Got error %v.", err)
+	}
+	if len(server.getSecrets) != 3 || bytes.Equal(cache.data, originalCache) {
+		t.Fatal("The SDK must send one live request and cache a successful reply.")
+	}
+	if _, found := server.getSecrets[2]["publicKey"]; found {
+		t.Error("The resumed request must not carry the public key.")
+	}
+}
+
+type bindStorageSaveRefusal struct {
+	ksm.IKeyValueStorage
+	key ksm.ConfigKey
+}
+
+func (s bindStorageSaveRefusal) Set(key ksm.ConfigKey, value interface{}) map[string]interface{} {
+	if key != s.key {
 		return s.IKeyValueStorage.Set(key, value)
 	}
 	// File storage can return the update even when it cannot write the file.
@@ -180,11 +279,26 @@ func (s appKeySaveRefusal) Set(key ksm.ConfigKey, value interface{}) map[string]
 	return config
 }
 
+func TestGetFoldersKeepsClientKeyWhenPendingStateSaveFails(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, _, server := newJustBoundSM(t)
+	clientKey := config.Get(ksm.KEY_CLIENT_KEY)
+	sm.Config = bindStorageSaveRefusal{config, ksm.GetConfigKey("goBindPending")}
+
+	folders, err := sm.GetFolders()
+	if err == nil || err.Error() != "failed to save the pending bind state" || folders != nil {
+		t.Fatalf("Expected a pending bind save error and no folders. Got error %v.", err)
+	}
+	if len(server.getFolders) != 1 || config.Get(ksm.KEY_APP_KEY) != "" || config.Get(ksm.KEY_CLIENT_KEY) != clientKey {
+		t.Fatal("The SDK must keep the client key and not start the second request.")
+	}
+}
+
 func TestGetFoldersKeepsClientKeyWhenAppKeySaveFails(t *testing.T) {
 	defer ResetMockResponseQueue()
 	sm, config, f, server := newJustBoundSM(t)
 	clientKey := config.Get(ksm.KEY_CLIENT_KEY)
-	sm.Config = appKeySaveRefusal{config}
+	sm.Config = bindStorageSaveRefusal{config, ksm.KEY_APP_KEY}
 
 	folders, err := sm.GetFolders()
 	if err == nil || err.Error() != "failed to save the application key" || folders != nil {
@@ -319,10 +433,21 @@ func TestGetFoldersValidatesBindAndLaterResponses(t *testing.T) {
 				t.Fatalf("Expected two requests. Got %d.", len(server.getFolders))
 			}
 
+			if tc.wantError {
+				folders, err := sm.GetFolders()
+				if err != nil {
+					t.Fatalf("The retry did not complete the bind. Got error %v.", err)
+				}
+				requireBoundFolders(t, folders, f)
+			}
 			f.response = server.finishResponse
 			checkResponse("invalid get_folders response")
-			if len(server.getFolders) != 3 {
-				t.Fatalf("Expected one more request. Got %d requests in total.", len(server.getFolders))
+			wantRequests := 3
+			if tc.wantError {
+				wantRequests++
+			}
+			if len(server.getFolders) != wantRequests {
+				t.Fatalf("Expected %d requests. Got %d requests in total.", wantRequests, len(server.getFolders))
 			}
 		})
 	}
