@@ -21,6 +21,7 @@ type bindServer struct {
 	clientKey           []byte
 	repeatAppKey        bool
 	finishResponse      []byte
+	finishCiphertext    bool
 	finishError         error
 	completeBeforeError bool
 	getFolders          []map[string]interface{}
@@ -54,6 +55,7 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 			s.getSecrets = append(s.getSecrets, payload)
 		}
 		response := s.fixture.response
+		encryptResponse := true
 		if publicKey, _ := payload["publicKey"].(string); s.repeatAppKey || publicKey != "" {
 			encryptedAppKey, err := ksm.EncryptAesGcm(s.fixture.appKey, s.clientKey)
 			if err != nil {
@@ -71,9 +73,12 @@ func (s *bindServer) RoundTrip(req *http.Request) (*http.Response, error) {
 			s.bindFinished = true
 			if len(s.getFolders)+len(s.getSecrets) == 2 && s.finishResponse != nil {
 				response = s.finishResponse
+				encryptResponse = !s.finishCiphertext
 			}
 		}
-		if len(response) > 0 {
+		if !encryptResponse {
+			body = response
+		} else if len(response) > 0 {
 			if body, err = ksm.EncryptAesGcm(response, key); err != nil {
 				return nil, err
 			}
@@ -228,9 +233,8 @@ func TestFolderBindResumesBeforeWriteAfterRestart(t *testing.T) {
 	}
 }
 
-func TestRecordBindDoesNotUseTheOfflineCache(t *testing.T) {
-	defer ResetMockResponseQueue()
-	sm, config, _, server := newJustBoundSM(t)
+func populatedBindCache(t *testing.T) *memCache {
+	t.Helper()
 	key, err := ksm.GetRandomBytes(32)
 	if err != nil {
 		t.Fatal(err)
@@ -239,7 +243,13 @@ func TestRecordBindDoesNotUseTheOfflineCache(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cache := &memCache{data: append(key, cached...)}
+	return &memCache{data: append(key, cached...)}
+}
+
+func TestRecordBindDoesNotUseTheOfflineCache(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, _, server := newJustBoundSM(t)
+	cache := populatedBindCache(t)
 	originalCache := bytes.Clone(cache.data)
 	sm.SetCache(cache)
 	server.finishError = errors.New("mock connection error")
@@ -261,6 +271,68 @@ func TestRecordBindDoesNotUseTheOfflineCache(t *testing.T) {
 	}
 	if _, found := server.getSecrets[2]["publicKey"]; found {
 		t.Error("The resumed request must not carry the public key.")
+	}
+}
+
+func TestRecordBindKeepsCacheWhenTheFinalReplyIsInvalid(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reply      string
+		ciphertext bool
+		wantError  string
+	}{
+		{name: "invalid encrypted reply", reply: "invalid", ciphertext: true, wantError: "error decrypting"},
+		{name: "invalid record list", reply: `{"records":{}}`, wantError: "invalid get_secret response while finishing the bind"},
+		{name: "repeated application key", reply: `{"encryptedAppKey":"again"}`, wantError: "the application bind did not complete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer ResetMockResponseQueue()
+			sm, config, _, server := newJustBoundSM(t)
+			cache := populatedBindCache(t)
+			originalCache := bytes.Clone(cache.data)
+			sm.SetCache(cache)
+			server.finishResponse = []byte(tc.reply)
+			server.finishCiphertext = tc.ciphertext
+
+			if records, err := sm.GetSecrets(nil); err == nil || !strings.Contains(err.Error(), tc.wantError) || records != nil {
+				t.Fatalf("Expected a bind error and no records. Got error %v.", err)
+			}
+			if len(server.getSecrets) != 2 || config.Get(ksm.GetConfigKey("goBindPending")) != "true" {
+				t.Fatal("The SDK must keep the bind pending after an invalid final reply.")
+			}
+			if !bytes.Equal(cache.data, originalCache) {
+				t.Fatal("An invalid bind reply must not replace the offline cache.")
+			}
+		})
+	}
+}
+
+func TestBindWaitsForPendingStateRemoval(t *testing.T) {
+	defer ResetMockResponseQueue()
+	sm, config, _, server := newJustBoundSM(t)
+	pendingKey := ksm.GetConfigKey("goBindPending")
+	sm.Config = bindStorageDeleteRefusal{config, pendingKey}
+	cache := populatedBindCache(t)
+	originalCache := bytes.Clone(cache.data)
+	sm.SetCache(cache)
+
+	const wantError = "failed to clear the pending bind state"
+	if records, err := sm.GetSecrets(nil); err == nil || err.Error() != wantError || records != nil {
+		t.Fatalf("Expected a pending bind removal error and no records. Got error %v.", err)
+	}
+	if !server.bindFinished || config.Get(pendingKey) != "true" || !bytes.Equal(cache.data, originalCache) {
+		t.Fatal("The SDK must keep the pending state and the offline cache if storage refuses the delete.")
+	}
+	if err := sm.CompleteTransaction("test-transaction", false); err == nil || err.Error() != wantError || server.writeCount != 0 {
+		t.Fatalf("Expected a pending bind removal error and no writes. Got error %v.", err)
+	}
+
+	sm.Config = config
+	if err := sm.CompleteTransaction("test-transaction", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(server.getFolders) != 2 || config.Get(pendingKey) != "" || server.writeCount != 1 {
+		t.Fatal("The SDK must clear the pending state before it sends the write.")
 	}
 }
 
@@ -348,13 +420,16 @@ func TestGetFoldersAcceptsAppKeyWithDifferentBase64Encoding(t *testing.T) {
 	}
 }
 
-type clientKeyDeleteRefusal struct {
+type bindStorageDeleteRefusal struct {
 	ksm.IKeyValueStorage
+	key ksm.ConfigKey
 }
 
-func (s clientKeyDeleteRefusal) Delete(key ksm.ConfigKey) map[string]interface{} {
-	if key == ksm.KEY_CLIENT_KEY {
-		return s.ReadStorage()
+func (s bindStorageDeleteRefusal) Delete(key ksm.ConfigKey) map[string]interface{} {
+	if key == s.key {
+		config := s.ReadStorage()
+		delete(config, string(key))
+		return config
 	}
 	return s.IKeyValueStorage.Delete(key)
 }
@@ -362,7 +437,7 @@ func (s clientKeyDeleteRefusal) Delete(key ksm.ConfigKey) map[string]interface{}
 func TestGetFoldersReturnsAnErrorWhenTheBindDoesNotComplete(t *testing.T) {
 	defer ResetMockResponseQueue()
 	sm, config, _, server := newJustBoundSM(t)
-	sm.Config = clientKeyDeleteRefusal{config}
+	sm.Config = bindStorageDeleteRefusal{config, ksm.KEY_CLIENT_KEY}
 	server.repeatAppKey = true
 
 	folders, err := sm.GetFolders()

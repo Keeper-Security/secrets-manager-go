@@ -906,7 +906,7 @@ type queryCacheMode uint8
 const (
 	queryCacheOff queryCacheMode = iota
 	queryCacheReadWrite
-	queryCacheWriteOnly
+	queryCacheDeferredWrite
 )
 
 func (c *SecretsManager) PostQuery(path string, payload interface{}) ([]byte, error) {
@@ -924,7 +924,12 @@ func (c *SecretsManager) PostQuery(path string, payload interface{}) ([]byte, er
 	return c.postQuery(path, payload, cacheMode)
 }
 
-func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode queryCacheMode) (body []byte, err error) {
+func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode queryCacheMode) ([]byte, error) {
+	body, _, err := c.postQueryWithCache(path, payload, cacheMode)
+	return body, err
+}
+
+func (c *SecretsManager) postQueryWithCache(path string, payload interface{}, cacheMode queryCacheMode) (body, cacheEntry []byte, err error) {
 	keeperServer := GetServerHostname(c.Hostname, c.Config)
 	url := fmt.Sprintf("https://%s/api/rest/sm/v1/%s", keeperServer, path)
 	useCache := c.cache != nil && path == "get_secret"
@@ -951,7 +956,7 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 
 		transmissionKey = c.GenerateTransmissionKey(transmissionKeyId)
 		if transmissionKey == nil {
-			return nil, errors.New("error generating the transmission key")
+			return nil, nil, errors.New("error generating the transmission key")
 		}
 
 		if c.context != nil {
@@ -959,14 +964,14 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 		}
 		encryptedPayloadAndSignature, err := c.encryptAndSignPayload(transmissionKey, payload)
 		if err != nil {
-			return nil, fmt.Errorf("error encrypting payload: %w", err)
+			return nil, nil, fmt.Errorf("error encrypting payload: %w", err)
 		}
 		oidcTokenSource = encryptedPayloadAndSignature.oidcTokenSource
 
 		ksmRs, err = c.PostFunction(url, transmissionKey, encryptedPayloadAndSignature, c.VerifySslCerts)
 		if err != nil {
 			if errors.Is(err, errInvalidProxyURL) {
-				return nil, fmt.Errorf("error during POST request: %w", err)
+				return nil, nil, fmt.Errorf("error during POST request: %w", err)
 			}
 			if readCache {
 				if cachedData, cerr := c.cache.GetCachedValue(); cerr == nil && len(cachedData) >= Aes256KeySize {
@@ -977,7 +982,7 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 					break
 				}
 			}
-			return nil, errors.New("error during POST request: " + err.Error())
+			return nil, nil, errors.New("error during POST request: " + err.Error())
 		}
 
 		if ksmRs.StatusCode == 200 {
@@ -985,7 +990,11 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 				data := make([]byte, 0, len(transmissionKey.Key)+len(ksmRs.Data))
 				data = append(data, transmissionKey.Key...)
 				data = append(data, ksmRs.Data...)
-				c.cache.SaveCachedValue(data)
+				if cacheMode == queryCacheDeferredWrite {
+					cacheEntry = data
+				} else {
+					c.cache.SaveCachedValue(data)
+				}
 			}
 			break
 		}
@@ -1006,7 +1015,7 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 			if retryAfter, throttled := parseThrottle(ksmRs.Data); throttled {
 				if throttleAttempt >= maxThrottleRetries {
 					klog.Error(fmt.Sprintf("Request throttled; exhausted %d retries", maxThrottleRetries))
-					return nil, fmt.Errorf("POST Error: %w", ErrThrottled)
+					return nil, nil, fmt.Errorf("POST Error: %w", ErrThrottled)
 				}
 				delay := throttleDelay(throttleAttempt, retryAfter)
 				klog.Warning(fmt.Sprintf("Request throttled (attempt %d/%d); retrying in %v",
@@ -1027,24 +1036,27 @@ func (c *SecretsManager) postQuery(path string, payload interface{}, cacheMode q
 				httpErr = &OidcRequestError{TokenSource: oidcTokenSource, Err: khe}
 			}
 			klog.Error("POST Error: " + httpErr.Error())
-			return nil, fmt.Errorf("POST Error: %w", httpErr)
+			return nil, nil, fmt.Errorf("POST Error: %w", httpErr)
 		}
 		// The only retry HandleHttpError asks for is a server key rotation. Stop if the server
 		// keeps asking, so a configuration that cannot keep the new key id does not loop forever.
 		keyRotations++
 		if keyRotations > maxKeyRotationRetries {
 			klog.Error(fmt.Sprintf("The server asked for a different public key %d times; giving up", keyRotations))
-			return nil, fmt.Errorf("POST Error: the server public key rotation did not complete after %d attempts", maxKeyRotationRetries)
+			return nil, nil, fmt.Errorf("POST Error: the server public key rotation did not complete after %d attempts", maxKeyRotationRetries)
 		}
 	}
 
 	if ksmRs != nil && len(ksmRs.Data) > 0 {
-		decryptedResponseBytes, err := Decrypt(ksmRs.Data, transmissionKey.Key)
-		return decryptedResponseBytes, err
+		body, err = Decrypt(ksmRs.Data, transmissionKey.Key)
+		if err != nil {
+			return body, nil, err
+		}
+		return body, cacheEntry, nil
 	}
 
 	// break out of the loop only on success - empty body/data is a valid response ex. for update
-	return []byte{}, err
+	return []byte{}, cacheEntry, err
 }
 
 func (c *SecretsManager) PostFunction(
@@ -1345,11 +1357,11 @@ func (c *SecretsManager) readResponse(path string, options QueryOptions) (map[st
 		}
 		cacheMode := queryCacheReadWrite
 		if finishBind {
-			cacheMode = queryCacheWriteOnly
+			cacheMode = queryCacheDeferredWrite
 		} else if payload.PublicKey != "" {
 			cacheMode = queryCacheOff
 		}
-		body, err := c.postQuery(path, payload, cacheMode)
+		body, cacheEntry, err := c.postQueryWithCache(path, payload, cacheMode)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1389,6 +1401,14 @@ func (c *SecretsManager) readResponse(path string, options QueryOptions) (map[st
 		}
 		if finishBind {
 			c.Config.Delete(keyBindPending)
+			// Read the marker again because Delete does not report a save error.
+			if c.bindPending() {
+				return nil, nil, errors.New("failed to clear the pending bind state")
+			}
+			// Keep the cache unchanged until the SDK accepts the bind reply.
+			if cacheEntry != nil && c.cache != nil {
+				c.cache.SaveCachedValue(cacheEntry)
+			}
 		}
 		return response, appKey, nil
 	}
