@@ -1180,12 +1180,12 @@ func newKeeperFolder(folderMap map[string]interface{}, folderKey []byte, useGcm 
 					return nil, nil
 				}
 				if rawName, found := data["name"]; found && rawName != nil {
-					name, isString := rawName.(string)
-					if !isString {
+					if name, ok := rawName.(string); ok {
+						folder.Name = name
+					} else if !rootGcm {
 						klog.Error("error parsing folder name for " + folder.FolderUid + ": name is not a string")
 						return nil, nil
 					}
-					folder.Name = name
 				}
 			} else {
 				klog.Error("error decrypting folder name for " + folder.FolderUid)

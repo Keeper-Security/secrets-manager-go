@@ -2,6 +2,7 @@ package test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -166,5 +167,83 @@ func TestRootFolderGcmNotJson(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "secret-not-json") {
 		t.Errorf("log holds the decrypted text: %q", buf.String())
+	}
+}
+
+func TestGetFoldersGcmRootVariants(t *testing.T) {
+	cases := []struct {
+		name       string
+		data       string
+		parent     json.RawMessage
+		wantName   string
+		wantSkip   bool
+		wantRename bool
+	}{
+		{name: "non-text name", data: `{"name":123,"color":"blue"}`, wantRename: true},
+		{name: "empty parent", data: `{"name":"root"}`, parent: json.RawMessage(`""`), wantName: "root"},
+		{name: "null parent", data: `{"name":"root"}`, parent: json.RawMessage(`null`), wantName: "root"},
+		{name: "non-text parent", data: `{"name":"root"}`, parent: json.RawMessage(`false`), wantSkip: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer ResetMockResponseQueue()
+			f := newFoldersFixture(t)
+			var response struct {
+				Folders []map[string]interface{} `json:"folders"`
+			}
+			if err := json.Unmarshal(f.response, &response); err != nil {
+				t.Fatal(err)
+			}
+			encrypted, err := ksm.EncryptAesGcm([]byte(tc.data), f.rootKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := response.Folders[0]
+			root["data"] = ksm.BytesToUrlSafeStr(encrypted)
+			if tc.parent != nil {
+				root["parent"] = tc.parent
+			}
+			f.response, err = json.Marshal(response)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sm, server := newFolderServerSM(f)
+
+			folders, err := sm.GetFolders()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantSkip {
+				if len(folders) != 0 {
+					t.Fatalf("Expected no folders. Got %d.", len(folders))
+				}
+				return
+			}
+			if len(folders) != 3 || findFolder(folders, f.gcmUid) == nil || findFolder(folders, f.cbcUid) == nil {
+				t.Fatalf("Expected the root and its two subfolders. Got %d folders.", len(folders))
+			}
+			folder := findFolder(folders, f.rootUid)
+			if folder == nil || !folder.UseGcm || folder.ParentUid != "" || folder.Name != tc.wantName ||
+				!bytes.Equal(folder.FolderKey, f.rootKey) {
+				t.Fatal("The root did not have the expected type, name, parent, or key.")
+			}
+
+			if tc.wantRename {
+				(*Ctx).Transport = &driveServer{
+					folderServer: server,
+					secretResponse: lookupReply(t, map[string]interface{}{
+						"folderUid": f.rootUid,
+						"folderKey": root["folderKey"],
+					}),
+				}
+				if err := sm.UpdateFolder(f.rootUid, "renamed", folders); err != nil {
+					t.Fatal(err)
+				}
+				if len(server.updates) != 1 {
+					t.Fatalf("Expected one update_folder request. Got %d.", len(server.updates))
+				}
+				assertOnlyNameChanged(t, decodeData(t, server.updates[0], f.rootKey, true), tc.data, "renamed")
+			}
+		})
 	}
 }

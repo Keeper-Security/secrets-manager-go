@@ -1350,13 +1350,16 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool, p
 		return folderListing{}, false, err
 	}
 
+	// Check the response before saving the app key.
 	var decryptedResponseDict map[string]interface{}
-	if finishBind {
-		if err := json.Unmarshal(decryptedResponseBytes, &decryptedResponseDict); err != nil || decryptedResponseDict == nil {
+	decodeErr := json.Unmarshal(decryptedResponseBytes, &decryptedResponseDict)
+	foldersValue := decryptedResponseDict["folders"]
+	responseFolders, foldersAreArray := foldersValue.([]interface{})
+	if decodeErr != nil || decryptedResponseDict == nil || (foldersValue != nil && !foldersAreArray) {
+		if finishBind {
 			return folderListing{}, false, errors.New("invalid get_folders response while finishing the bind")
 		}
-	} else {
-		decryptedResponseDict = JsonToDict(BytesToString(decryptedResponseBytes))
+		return folderListing{}, false, errors.New("invalid get_folders response")
 	}
 
 	var appKey []byte
@@ -1406,85 +1409,79 @@ func (c *SecretsManager) fetchAndDecryptFolders(finishBind, keepMetadata bool, p
 		listing.metadata = make(map[*KeeperFolder]map[string]interface{})
 	}
 
-	if foldersResp, found := decryptedResponseDict["folders"]; found && foldersResp != nil {
-		if siFolders, ok := foldersResp.([]interface{}); ok {
-			for _, f := range siFolders {
-				func() {
-					fmap, ok := f.(map[string]interface{})
-					if !ok {
-						klog.Error("Folder skipped: the entry is not an object")
-						return
-					}
-					folderUid, _ := fmap["folderUid"].(string)
-					if parents != nil && folderUid != "" {
-						var parent folderParent
-						if raw := fmap["parent"]; raw != nil {
-							uid, isString := raw.(string)
-							parent = folderParent{uid: uid, invalid: !isString}
-						}
-						if previous, repeated := parents[folderUid]; repeated && (previous.invalid || previous.uid != parent.uid) {
-							parent.invalid = true
-						}
-						parents[folderUid] = parent
-					}
-					// Log the UID only: a skip reason must never carry a name, a key or decrypted data.
-					skip := func(reason string) {
-						klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
-					}
-					defer func() {
-						if r := recover(); r != nil {
-							skip("an error while decrypting the folder")
-						}
-					}()
-
-					sKey, ok := fmap["folderKey"].(string)
-					if !ok {
-						skip("the folder key is missing or is not text")
-						return
-					}
-					fkey := []byte{}
-					useGcm := false
-					if iParent, found := fmap["parent"]; found && iParent != nil {
-						if parent, ok := iParent.(string); ok && parent != "" {
-							sharedFolderKey := GetSharedFolderKey(listing.folders, siFolders, parent)
-							folderKeyBytes := decodeBase64NoLog(sKey)
-							// A wrapped AES-GCM subfolder key is 60 bytes.
-							// A wrapped AES-CBC subfolder key is 64 bytes.
-							if len(folderKeyBytes) == 60 {
-								if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
-									fkey = folderKey
-									useGcm = true
-								}
-							} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
-								fkey = folderKey
-							}
-						}
-					} else {
-						// no parent - use appKey to decrypt
-						if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
-							fkey = folderKey
-						}
-					}
-					if len(fkey) == 0 {
-						skip("the folder key failed to decrypt")
-						return
-					}
-
-					folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
-					if folder != nil {
-						folder.hasData = metadata != nil
-						listing.folders = append(listing.folders, folder)
-						if keepMetadata && metadata != nil {
-							listing.metadata[folder] = metadata
-						}
-					}
-				}()
+	for _, f := range responseFolders {
+		func() {
+			fmap, ok := f.(map[string]interface{})
+			if !ok {
+				klog.Error("Folder skipped: the entry is not an object")
+				return
 			}
-		} else if finishBind {
-			return folderListing{}, false, errors.New("invalid get_folders response while finishing the bind")
-		} else {
-			klog.Error("folder JSON is in incorrect format")
-		}
+			folderUid, _ := fmap["folderUid"].(string)
+			var parent folderParent
+			if raw := fmap["parent"]; raw != nil {
+				uid, isString := raw.(string)
+				parent = folderParent{uid: uid, invalid: !isString}
+			}
+			if parents != nil && folderUid != "" {
+				indexed := parent
+				if previous, repeated := parents[folderUid]; repeated && (previous.invalid || previous.uid != parent.uid) {
+					indexed.invalid = true
+				}
+				parents[folderUid] = indexed
+			}
+			// Log the UID only. Do not log names, keys or decrypted data.
+			skip := func(reason string) {
+				klog.Error(fmt.Sprintf("Folder %s skipped: %s", folderUid, reason))
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					skip("an error while decrypting the folder")
+				}
+			}()
+
+			if parent.invalid {
+				skip("the parent UID is not text")
+				return
+			}
+			sKey, ok := fmap["folderKey"].(string)
+			if !ok {
+				skip("the folder key is missing or is not text")
+				return
+			}
+			fkey := []byte{}
+			useGcm := false
+			if parent.uid == "" {
+				if folderKey, err := Decrypt(decodeBase64NoLog(sKey), appKey); err == nil {
+					fkey = folderKey
+				}
+			} else {
+				sharedFolderKey := GetSharedFolderKey(listing.folders, responseFolders, parent.uid)
+				folderKeyBytes := decodeBase64NoLog(sKey)
+				// A wrapped AES-GCM subfolder key is 60 bytes.
+				// A wrapped AES-CBC subfolder key is 64 bytes.
+				if len(folderKeyBytes) == 60 {
+					if folderKey, err := Decrypt(folderKeyBytes, sharedFolderKey); err == nil {
+						fkey = folderKey
+						useGcm = true
+					}
+				} else if folderKey, err := DecryptAesCbc(folderKeyBytes, sharedFolderKey); err == nil {
+					fkey = folderKey
+				}
+			}
+			if len(fkey) == 0 {
+				skip("the folder key failed to decrypt")
+				return
+			}
+
+			folder, metadata := newKeeperFolder(fmap, fkey, useGcm)
+			if folder != nil {
+				folder.hasData = metadata != nil
+				listing.folders = append(listing.folders, folder)
+				if keepMetadata && metadata != nil {
+					listing.metadata[folder] = metadata
+				}
+			}
+		}()
 	}
 
 	return
