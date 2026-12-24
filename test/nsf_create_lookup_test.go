@@ -194,15 +194,17 @@ func TestRecordCreateCompletesBindBeforeWrite(t *testing.T) {
 		name           string
 		supplied       bool
 		finishResponse string
+		interrupted    bool
 	}{
 		{name: "read folder list"},
 		{name: "supplied folder list", supplied: true},
 		{name: "invalid bind response", supplied: true, finishResponse: `{"folders":{}}`},
+		{name: "retry with supplied folders", supplied: true, interrupted: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			saved := (*Ctx).Transport
 			t.Cleanup(func() { (*Ctx).Transport = saved })
-			sm, _, f, bind := newJustBoundSM(t)
+			sm, config, f, bind := newJustBoundSM(t)
 			uid := ksm.GenerateUid()
 			key := recordLookupKey(t)
 			setFoldersResponse(t, f, topLevelGcmFolder(t, f, uid, key))
@@ -225,9 +227,21 @@ func TestRecordCreateCompletesBindBeforeWrite(t *testing.T) {
 			if tc.supplied {
 				folders = []*ksm.KeeperFolder{{FolderUid: uid, FolderKey: key, IsDrive: true}}
 			}
+			wantReads := 2
+			if tc.interrupted {
+				bind.finishError = errors.New("mock connection error")
+				_, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(uid, ""), newCreateData(), folders)
+				if err == nil || len(drive.creates) != 0 || len(bind.getFolders) != 2 || bind.bindFinished {
+					t.Fatal("The SDK must not send a create request after an interrupted bind.")
+				}
+				bind.finishError = nil
+				reloaded := ksm.NewMemoryKeyValueStorage(config.ReadStorage())
+				sm = ksm.NewSecretsManager(&ksm.ClientOptions{Config: reloaded}, Ctx)
+				wantReads++
+			}
 			_, err := sm.CreateSecretWithRecordDataAndOptions(createOptionsFor(uid, ""), newCreateData(), folders)
-			if len(bind.getFolders) != 2 || !bind.bindFinished {
-				t.Fatalf("Expected two bind requests. Got %d.", len(bind.getFolders))
+			if len(bind.getFolders) != wantReads || !bind.bindFinished {
+				t.Fatalf("Expected %d bind requests. Got %d.", wantReads, len(bind.getFolders))
 			}
 			if tc.finishResponse != "" {
 				if err == nil || len(drive.creates) != 0 {
