@@ -2468,17 +2468,24 @@ func (c *SecretsManager) classifyFolderRoots(folders []*KeeperFolder, roots []st
 	}
 
 	// Read the folder markers only. No record or folder key data is necessary.
-	var response struct {
+	var response *struct {
 		Folders []struct {
 			UID  string          `json:"folderUid"`
 			Data json.RawMessage `json:"data"`
 		} `json:"folders"`
+		EncryptedAppKey string `json:"encryptedAppKey"`
 	}
 	const invalidResponse = "invalid get_secret response when checking folder type"
-	if err := json.Unmarshal(body, &response); err != nil {
+	if err := json.Unmarshal(body, &response); err != nil || response == nil {
 		return nil, errors.New(invalidResponse)
 	}
+	if response.EncryptedAppKey != "" {
+		return nil, errors.New("the application bind did not complete")
+	}
 	for _, entry := range response.Folders {
+		if strings.TrimSpace(entry.UID) == "" {
+			return nil, errors.New(invalidResponse)
+		}
 		if !slices.Contains(pending, entry.UID) {
 			continue
 		}

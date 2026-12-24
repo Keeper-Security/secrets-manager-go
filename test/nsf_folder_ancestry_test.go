@@ -255,3 +255,26 @@ func TestDeleteFolderKeepsOnlySubfoldersOfConfirmedRoots(t *testing.T) {
 		t.Errorf("Expected statuses %v. Got %v.", wantStatuses, statuses)
 	}
 }
+
+func TestDeleteFolderStopsWhenTypeCheckReplyIsInvalid(t *testing.T) {
+	for name, reply := range map[string]string{
+		"null reply":  `null`,
+		"null folder": `{"folders":[null]}`,
+		"bind reply":  `{"encryptedAppKey":"fixture"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm, server, f := newFolderWriteLookupSM(t)
+			uid := ksm.GenerateUid()
+			damageResponse(t, f, func(resp map[string]interface{}, entries []interface{}) {
+				root := paddedLookupRoot(t, f, f.rootKey, `{"name":"root"}`)
+				root["folderUid"] = uid
+				resp["folders"] = append(entries, root)
+			})
+			server.secretResponse = []byte(reply)
+
+			_, err := sm.DeleteFolder([]string{f.cbcUid, uid}, false)
+			requireNoFolderWrite(t, server, err, "")
+			requireFolderLookup(t, server, uid)
+		})
+	}
+}
