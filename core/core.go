@@ -1759,10 +1759,10 @@ func IncludeNsf() GetFoldersOption {
 	return func(o *getFoldersOptions) { o.includeNsf = true }
 }
 
-// getFolderList reads get_folders. keepMetadata keeps the decrypted folder data for UpdateFolder.
-// keepParents collects parent links for folder writes.
-func (c *SecretsManager) getFolderList(keepMetadata, keepParents bool) (listing folderListing, parents map[string]folderParent, err error) {
-	if keepParents {
+// getFolderList reads get_folders. keepMetadata keeps decrypted data for UpdateFolder.
+// forWrite collects parent links and keeps root keys when metadata is empty.
+func (c *SecretsManager) getFolderList(keepMetadata, forWrite bool) (listing folderListing, parents map[string]folderParent, err error) {
+	if forWrite {
 		parents = make(map[string]folderParent)
 	}
 	listing, err = c.fetchAndDecryptFolders(keepMetadata, parents)
@@ -1928,12 +1928,12 @@ func (c *SecretsManager) lookupRecordWriteFolders(uids []string) (map[string]rec
 func (c *SecretsManager) foldersForRecordWrite(folders []*KeeperFolder, folderUid, subFolderUid string) (map[string]recordWriteFolder, error) {
 	// Finish a first bind even if the caller supplied the folder keys.
 	if len(folders) == 0 || c.bindPending() || strings.TrimSpace(c.Config.Get(KEY_APP_KEY)) == "" {
-		read, err := c.GetFolders()
+		read, _, err := c.getFolderList(false, true)
 		if err != nil {
 			return nil, err
 		}
 		if len(folders) == 0 {
-			folders = read
+			folders = read.folders
 		}
 	}
 

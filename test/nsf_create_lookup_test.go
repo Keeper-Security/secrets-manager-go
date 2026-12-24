@@ -97,9 +97,11 @@ func TestRecordCreateChecksRootWithoutMetadata(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		listed    string
+		emptyData bool
 		subfolder bool
 	}{
 		{name: "listed classic root", listed: "classic"},
+		{name: "listed classic root with empty data", listed: "classic", emptyData: true},
 		{name: "listed NSF root", listed: "NSF"},
 		{name: "unlisted root"},
 		{name: "unlisted root with a known subfolder", subfolder: true},
@@ -108,7 +110,12 @@ func TestRecordCreateChecksRootWithoutMetadata(t *testing.T) {
 			driveKey := recordLookupKey(t)
 			sm, server, f := newDriveSM(t, func(f *foldersFixture) []interface{} {
 				damageResponse(t, f, func(_ map[string]interface{}, entries []interface{}) {
-					delete(entries[rootEntry].(map[string]interface{}), "data")
+					root := entries[rootEntry].(map[string]interface{})
+					if tc.emptyData {
+						root["data"] = ""
+					} else {
+						delete(root, "data")
+					}
 				})
 				switch tc.listed {
 				case "classic":
