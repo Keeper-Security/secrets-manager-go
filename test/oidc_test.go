@@ -735,8 +735,14 @@ func TestOidcMissingOwnerKey(t *testing.T) {
 	if _, err := sm.GetSecrets(nil); err != nil {
 		t.Fatalf("reads must work without appOwnerPublicKey: %v", err)
 	}
-	// Creating a record in a classic shared folder needs the owner key. The SDK looks up the
-	// folder key first, so the server lists the folder.
+	// CreateSecretWithRecordData uses get_secret if get_folders does not list the folder.
+	srv.reply(func(tk []byte) (int, []byte) {
+		enc, err := ksm.EncryptAesGcm([]byte(`{"folders":[]}`), tk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return 200, enc
+	})
 	srv.reply(func(tk []byte) (int, []byte) {
 		res := NewMockResponse([]byte{}, 200, nil)
 		res.AddFolder("someFolderUid", nil)

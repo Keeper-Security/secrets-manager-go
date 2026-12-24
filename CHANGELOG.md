@@ -2,6 +2,8 @@
 
 ## v1.8.0
 
+* KSM-1056 - Added NSF (Keeper Drive) record creation and the `IsDrive` field on `Record`, `Folder`, and `KeeperFolder`. Use `GetFoldersWithOptions(core.IncludeNsf())` to include NSF folders. This option downloads all records that the application can access. `GetFolders()` keeps its original signature. Use field names in `KeeperFolder` literals.
+* KSM-1056 - Folder writes require a confirmed classic shared root. The SDK reads the current folder list even if you supply one to `CreateFolder()` or `UpdateFolder()`. It can send a filtered `get_secret` request to check the root type. `DeleteFolder()` returns `access_denied` for confirmed classic roots and `doesnt_exist` for NSF folders and folders it cannot verify.
 * KSM-1048 - `GetFolders()` can now bind a new client. It validates both bind replies and returns the folder list from the second reply. If a bind is interrupted, the SDK resumes it before a write.
 * KSM-1688 - `GetFolders()` now reads AES-GCM root folders, including names with zero padding to 255 bytes. It sets `UseGcm` for these roots. If the metadata is not valid JSON or the name is not text, the SDK keeps the root with an empty name. AES-CBC root names read as before. The SDK skips roots with data that it cannot decrypt.
 * KSM-1870 - Raised the minimum supported Go version from 1.16 to 1.26. Every `go.mod` now declares `go 1.26`, and CI builds and tests against Go 1.26.x and 1.27.x. Go 1.16 through 1.25 are no longer supported. The module path is unchanged.

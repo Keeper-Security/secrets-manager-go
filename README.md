@@ -218,6 +218,14 @@ secretToUpdate.SetPassword("NewPassword123$")
 secretsManager.Save(secretToUpdate)
 ```
 
+### List Keeper Drive folders
+
+Use `GetFoldersWithOptions(ksm.IncludeNsf())` to include Keeper Drive folders and set `IsDrive`.
+This sends an additional `get_secret` request that downloads all records the application can access.
+`GetFolders()` keeps its original signature and does not set `IsDrive`.
+
+Use field names in `KeeperFolder` literals. The new fields change the struct layout.
+
 ## Custom Cache
 
 The SDK supports pluggable caching through the `ICache` interface. The cache is an **offline resilience mechanism**, not a request-rate limiter. The SDK always contacts the Keeper API on every call. After a successful response it writes the encrypted payload to `SaveCachedValue`. When the API is unreachable (DNS failure, connection refused, TLS error, timeout, or non-200 response), the SDK calls `GetCachedValue` and — if a prior payload exists — decrypts and returns those records instead of surfacing the error. A warning is logged when cached records are served.

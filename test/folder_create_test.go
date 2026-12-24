@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
 	"testing"
 
 	ksm "github.com/keeper-security/secrets-manager-go/core"
@@ -35,37 +36,20 @@ func (c *requestCapture) RoundTrip(req *http.Request) (*http.Response, error) {
 // create_folder payload plus the shared folder key used to build it.
 func createFolderRequest(t *testing.T, name string) (payload map[string]interface{}, sharedFolderKey []byte) {
 	t.Helper()
-	configJson := MockConfig{}.MakeJson(MockConfig{}.MakeConfig(nil, "", "", ""))
-	sm := ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(configJson)}, Ctx)
-
-	capture := &requestCapture{inner: (*Ctx).Transport}
-	(*Ctx).Transport = capture
-
-	sharedFolderKey, _ = ksm.GetRandomBytes(32)
-	sharedFolderUid, _ := GetRandomUid()
-	folders := []*ksm.KeeperFolder{{FolderUid: sharedFolderUid, FolderKey: sharedFolderKey}}
-
-	MockResponseQueue.AddMockResponse(NewMockResponse([]byte{}, 200, nil))
-	if _, err := sm.CreateFolder(ksm.CreateOptions{FolderUid: sharedFolderUid}, name, folders); err != nil {
+	sm, server, f := newFolderWriteLookupSM(t)
+	folders := []*ksm.KeeperFolder{{FolderUid: f.rootUid, FolderKey: f.rootKey}}
+	if _, err := sm.CreateFolder(ksm.CreateOptions{FolderUid: f.rootUid}, name, folders); err != nil {
 		t.Fatalf("CreateFolder failed: %v", err)
 	}
-	if len(capture.bodies) != 1 {
-		t.Fatalf("want 1 request, got %d", len(capture.bodies))
+	want := []string{"get_folders", "create_folder"}
+	if !slices.Equal(server.calls, want) || len(server.folderCreates) != 1 {
+		t.Fatalf("Expected requests %v. Got %v.", want, server.calls)
 	}
-
-	plain, err := ksm.Decrypt(capture.bodies[0], (*Ctx).TransmissionKey.Key)
-	if err != nil {
-		t.Fatalf("cannot decrypt the request body: %v", err)
-	}
-	if err := json.Unmarshal(plain, &payload); err != nil {
-		t.Fatalf("request body is not JSON: %v", err)
-	}
-	return payload, sharedFolderKey
+	return server.folderCreates[0], f.rootKey
 }
 
 // Check that the wrapped folder key is 64 bytes and uses AES-CBC.
 func TestCreateFolderWrapsKeyWithCbc(t *testing.T) {
-	defer ResetMockResponseQueue()
 	payload, sharedFolderKey := createFolderRequest(t, "KSM-1850 key wrap")
 
 	wrapped := ksm.UrlSafeStrToBytes(payload["sharedFolderKey"].(string))
@@ -84,7 +68,6 @@ func TestCreateFolderWrapsKeyWithCbc(t *testing.T) {
 // Check that the folder data uses AES-CBC and contains the requested name.
 // Use the key length to select the key cipher without relying on the key test.
 func TestCreateFolderDataIsCbc(t *testing.T) {
-	defer ResetMockResponseQueue()
 	const name = "KSM-1850 data cipher"
 	payload, sharedFolderKey := createFolderRequest(t, name)
 

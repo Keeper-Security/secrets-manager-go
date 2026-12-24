@@ -229,6 +229,13 @@ func TestGetFoldersGcmRootVariants(t *testing.T) {
 			}
 
 			if tc.wantRename {
+				(*Ctx).Transport = &driveServer{
+					folderServer: server,
+					secretResponse: lookupReply(t, map[string]interface{}{
+						"folderUid": f.rootUid,
+						"folderKey": root["folderKey"],
+					}),
+				}
 				if err := sm.UpdateFolder(f.rootUid, "renamed", folders); err != nil {
 					t.Fatal(err)
 				}
