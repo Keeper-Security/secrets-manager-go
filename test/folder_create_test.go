@@ -1,9 +1,7 @@
 package test
 
-// KSM-1850: CreateFolder must write the same ciphers a classic (non-NSF) client writes: the folder
-// key wrapped with AES-CBC under the shared folder key (64 bytes), and the folder data encrypted
-// with AES-CBC under the folder key. Go 1.7.0 and Commander read a 60-byte GCM key under a classic
-// parent as an NSF key and cannot open the folder.
+// CreateFolder uses AES-CBC for the key and data of a classic subfolder.
+// This format lets Go SDK 1.7.0 and Keeper Commander open the subfolder.
 
 import (
 	"bytes"
@@ -68,8 +66,7 @@ func createFolderRequest(t *testing.T, name string) (payload map[string]interfac
 	return payload, sharedFolderKey
 }
 
-// KSM-1850 AC1: the wrapped folder key is 64 bytes, the AES-CBC unwraps it with the shared folder
-// key, and AES-GCM does not.
+// Check that the wrapped folder key is 64 bytes and uses AES-CBC.
 func TestCreateFolderWrapsKeyWithCbc(t *testing.T) {
 	defer ResetMockResponseQueue()
 	payload, sharedFolderKey := createFolderRequest(t, "KSM-1850 key wrap")
@@ -87,9 +84,8 @@ func TestCreateFolderWrapsKeyWithCbc(t *testing.T) {
 	}
 }
 
-// KSM-1850 AC2: the folder data decrypts with AES-CBC under the folder key to the requested name,
-// and AES-GCM does not decrypt it. The key is unwrapped by its length so this test does not depend
-// on the key-wrap assertion above.
+// Check that the folder data uses AES-CBC and contains the requested name.
+// Use the key length to select the key cipher without relying on the key test.
 func TestCreateFolderDataIsCbc(t *testing.T) {
 	defer ResetMockResponseQueue()
 	const name = "KSM-1850 data cipher"

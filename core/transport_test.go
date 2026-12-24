@@ -1,8 +1,8 @@
 package core
 
 import (
+	"errors"
 	"net/http"
-	"net/url"
 	"testing"
 )
 
@@ -22,22 +22,49 @@ func TestGetTransportEnvProxyFieldSet(t *testing.T) {
 // TestGetTransportExplicitProxyUrl verifies that an explicit ProxyUrl is wired
 // into the transport and returns the expected proxy for outbound requests.
 func TestGetTransportExplicitProxyUrl(t *testing.T) {
-	const proxyAddr = "http://explicit.proxy.com:9999"
-	tr, err := getTransport(proxyAddr, true)
-	if err != nil {
-		t.Fatalf("getTransport returned error: %v", err)
-	}
+	for _, proxyAddr := range []string{
+		"http://proxy.example:9999",
+		"https://proxy.example",
+		"socks5://proxy.example:1080",
+		"socks5h://proxy.example:1080",
+	} {
+		t.Run(proxyAddr, func(t *testing.T) {
+			tr, err := getTransport(proxyAddr, true)
+			if err != nil {
+				t.Fatalf("getTransport returned an error: %v", err)
+			}
+			if tr == nil || tr.Proxy == nil {
+				t.Fatal("expected a transport with a proxy function")
+			}
 
-	req, _ := http.NewRequest("GET", "https://keepersecurity.com", nil)
-	got, err := tr.Proxy(req)
-	if err != nil {
-		t.Fatalf("transport.Proxy returned error: %v", err)
+			req, err := http.NewRequest("GET", "https://example.invalid", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := tr.Proxy(req)
+			if err != nil {
+				t.Fatalf("transport.Proxy returned an error: %v", err)
+			}
+			if got == nil || got.String() != proxyAddr {
+				t.Errorf("expected proxy %s, got %v", proxyAddr, got)
+			}
+		})
 	}
-	if got == nil {
-		t.Fatal("expected proxy URL from explicit ProxyUrl, got nil")
-	}
-	want, _ := url.Parse(proxyAddr)
-	if got.String() != want.String() {
-		t.Errorf("expected proxy %s, got %s", want, got)
+}
+
+func TestGetTransportRejectsInvalidProxyScheme(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		proxyURL string
+	}{
+		{"unsupported", "ftp://proxy.example:8080"},
+		{"missing", "//proxy.example:8080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := getTransport(tc.proxyURL, true)
+			if tr != nil || !errors.Is(err, errInvalidProxyURL) {
+				t.Fatalf("expected no transport and an invalid proxy URL error, got transport: %t, error: %v", tr != nil, err)
+			}
+		})
 	}
 }

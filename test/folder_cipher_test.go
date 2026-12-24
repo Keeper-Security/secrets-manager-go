@@ -1,7 +1,6 @@
 package test
 
-// KSM-1064: a subfolder key is read by its length (60 bytes AES-GCM, 64 bytes AES-CBC), and a
-// rename encrypts the folder data in the cipher the folder already uses.
+// The SDK selects the subfolder key cipher by length. A rename keeps the folder data cipher.
 
 import (
 	"encoding/json"
@@ -19,8 +18,7 @@ func findFolder(folders []*ksm.KeeperFolder, uid string) *ksm.KeeperFolder {
 	return nil
 }
 
-// KSM-1064 AC2: one response with a 60-byte and a 64-byte subfolder key. Both names decrypt, both
-// keys unwrap, and UseGcm is true only for the 60-byte folder.
+// Check both keys and names in one response. Only the folder with a 60-byte key sets UseGcm.
 func TestGetFoldersReadsSubfoldersByKeySize(t *testing.T) {
 	defer ResetMockResponseQueue()
 	f := newFoldersFixture(t)
@@ -55,9 +53,8 @@ func TestGetFoldersReadsSubfoldersByKeySize(t *testing.T) {
 	}
 }
 
-// KSM-1064 AC3: renaming each subfolder sends data in that folder's own cipher. The GCM folder's
-// data decrypts with AES-GCM, and the CBC folder's data is whole AES-CBC blocks that decrypt with
-// AES-CBC (DecryptAesCbc panics on anything else, so the length is checked first).
+// Check that each rename keeps the folder data cipher.
+// Check the AES-CBC data length before calling DecryptAesCbc.
 func TestUpdateFolderKeepsEachFolderCipher(t *testing.T) {
 	defer ResetMockResponseQueue()
 	f := newFoldersFixture(t)

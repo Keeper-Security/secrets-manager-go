@@ -21,12 +21,13 @@ type renameFixture struct {
 	appKey                  []byte
 	rootUid, cbcUid, gcmUid string
 	cbcKey, gcmKey          []byte
+	subfolderData           string
 	omitSubfolderData       bool
 }
 
 func newRenameFixture(t *testing.T) *renameFixture {
 	t.Helper()
-	f := &renameFixture{}
+	f := &renameFixture{subfolderData: richFolderData}
 	f.appKey, _ = ksm.GetRandomBytes(32)
 	f.cbcKey, _ = ksm.GetRandomBytes(32)
 	f.gcmKey, _ = ksm.GetRandomBytes(32)
@@ -51,10 +52,10 @@ func (f *renameFixture) response(t *testing.T) []byte {
 		m := map[string]interface{}{"folderUid": uid, "parent": f.rootUid}
 		if gcm {
 			m["folderKey"] = must(ksm.EncryptAesGcm(key, rootKey))
-			m["data"] = must(ksm.EncryptAesGcm([]byte(richFolderData), key))
+			m["data"] = must(ksm.EncryptAesGcm([]byte(f.subfolderData), key))
 		} else {
 			m["folderKey"] = must(ksm.EncryptAesCbc(key, rootKey))
-			m["data"] = must(ksm.EncryptAesCbc([]byte(richFolderData), key))
+			m["data"] = must(ksm.EncryptAesCbc([]byte(f.subfolderData), key))
 		}
 		if f.omitSubfolderData {
 			delete(m, "data")
@@ -80,12 +81,13 @@ func (f *renameFixture) response(t *testing.T) []byte {
 type renameServer struct {
 	t           *testing.T
 	fixture     *renameFixture
+	context     **ksm.Context
 	folderReads int
 	updates     []map[string]interface{}
 }
 
 func (s *renameServer) RoundTrip(req *http.Request) (*http.Response, error) {
-	key := (*Ctx).TransmissionKey.Key
+	key := (*s.context).TransmissionKey.Key
 	endpoint := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
 	body := []byte{}
 	switch endpoint {
@@ -114,9 +116,10 @@ func (s *renameServer) RoundTrip(req *http.Request) (*http.Response, error) {
 func newRenameClient(t *testing.T, f *renameFixture) (*ksm.SecretsManager, *renameServer) {
 	t.Helper()
 	configJson := MockConfig{}.MakeJson(MockConfig{}.MakeConfig(nil, "", ksm.BytesToBase64(f.appKey), ""))
-	sm := ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(configJson)}, Ctx)
-	server := &renameServer{t: t, fixture: f}
-	(*Ctx).Transport = server
+	ctx := &ksm.Context{}
+	server := &renameServer{t: t, fixture: f, context: &ctx}
+	ctx.Transport = server
+	sm := ksm.NewSecretsManager(&ksm.ClientOptions{Config: ksm.NewMemoryKeyValueStorage(configJson)}, &ctx)
 	return sm, server
 }
 
@@ -149,9 +152,9 @@ func parseData(t *testing.T, raw []byte) map[string]interface{} {
 	return out
 }
 
-func assertOnlyNameChanged(t *testing.T, got map[string]interface{}, newName string) {
+func assertOnlyNameChanged(t *testing.T, got map[string]interface{}, oldData, newName string) {
 	t.Helper()
-	want := parseData(t, []byte(richFolderData))
+	want := parseData(t, []byte(oldData))
 	want["name"] = newName
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("folder data after rename differs from the original in more than the name\n got: %v\nwant: %v", got, want)
@@ -180,17 +183,41 @@ func TestUpdateFolderKeepsAllDataExceptName(t *testing.T) {
 					uid, key, gcm = f.gcmUid, f.gcmKey, true
 				}
 
-				if err := sm.UpdateFolder(uid, "renamed", makeList(sm, f)); err != nil {
+				folders := makeList(sm, f)
+				reads := server.folderReads
+				if err := sm.UpdateFolder(uid, "renamed", folders); err != nil {
 					t.Fatalf("UpdateFolder failed: %v", err)
 				}
 
+				if got := server.folderReads - reads; got != 1 {
+					t.Errorf("expected 1 get_folders request during the rename, got %d", got)
+				}
 				if len(server.updates) != 1 {
 					t.Fatalf("expected 1 update_folder request, got %d", len(server.updates))
 				}
-				assertOnlyNameChanged(t, decodeData(t, server.updates[0], key, gcm), "renamed")
+				assertOnlyNameChanged(t, decodeData(t, server.updates[0], key, gcm), f.subfolderData, "renamed")
 			})
 		}
 	}
+}
+
+func TestUpdateFolderKeepsCurrentDataWithCachedFolders(t *testing.T) {
+	f := newRenameFixture(t)
+	sm, server := newRenameClient(t, f)
+	cached, err := sm.GetFolders()
+	if err != nil {
+		t.Fatalf("GetFolders failed: %v", err)
+	}
+
+	f.subfolderData = strings.Replace(f.subfolderData, `"color":"red"`, `"color":"blue"`, 1)
+	if err := sm.UpdateFolder(f.gcmUid, "renamed", cached); err != nil {
+		t.Fatalf("UpdateFolder failed: %v", err)
+	}
+
+	if len(server.updates) != 1 {
+		t.Fatalf("expected 1 update_folder request, got %d", len(server.updates))
+	}
+	assertOnlyNameChanged(t, decodeData(t, server.updates[0], f.gcmKey, true), f.subfolderData, "renamed")
 }
 
 func TestUpdateFolderRefreshesFolderWithoutData(t *testing.T) {
@@ -212,7 +239,20 @@ func TestUpdateFolderRefreshesFolderWithoutData(t *testing.T) {
 	if len(server.updates) != 1 {
 		t.Fatalf("expected 1 update_folder request, got %d", len(server.updates))
 	}
-	assertOnlyNameChanged(t, decodeData(t, server.updates[0], f.gcmKey, true), "renamed")
+	assertOnlyNameChanged(t, decodeData(t, server.updates[0], f.gcmKey, true), f.subfolderData, "renamed")
+}
+
+func TestUpdateFolderRejectsTargetNotInSuppliedList(t *testing.T) {
+	f := newRenameFixture(t)
+	sm, server := newRenameClient(t, f)
+	supplied := []*ksm.KeeperFolder{{FolderUid: f.gcmUid, FolderKey: f.gcmKey}}
+
+	if err := sm.UpdateFolder(f.cbcUid, "renamed", supplied); err == nil {
+		t.Fatal("expected an error for a folder outside the supplied list")
+	}
+	if server.folderReads != 0 || len(server.updates) != 0 {
+		t.Errorf("expected no requests, got %d get_folders and %d update_folder", server.folderReads, len(server.updates))
+	}
 }
 
 func TestUpdateFolderSendsNothingWhenDataStaysUnavailable(t *testing.T) {
@@ -224,6 +264,9 @@ func TestUpdateFolderSendsNothingWhenDataStaysUnavailable(t *testing.T) {
 
 	if err == nil {
 		t.Fatal("expected an error when the folder data is unavailable, got nil")
+	}
+	if server.folderReads != 1 {
+		t.Errorf("expected 1 get_folders request, got %d", server.folderReads)
 	}
 	if len(server.updates) != 0 {
 		t.Errorf("update_folder was sent %d time(s) without the complete folder data", len(server.updates))

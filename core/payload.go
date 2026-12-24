@@ -309,6 +309,11 @@ func FileUploadPayloadFromJson(jsonData string) *FileUploadPayload {
 type EncryptedPayload struct {
 	EncryptedPayload []byte
 	Signature        []byte
+	// Authorization, when set, is sent as the Authorization header instead of the signature.
+	// A federated (OIDC) client sets it to "EncryptedBearer <base64>".
+	Authorization string
+
+	oidcTokenSource string
 }
 
 func NewEncryptedPayload(encryptedPayload []byte, signature []byte) *EncryptedPayload {

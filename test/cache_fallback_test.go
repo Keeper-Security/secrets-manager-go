@@ -99,3 +99,42 @@ func TestCacheFallbackOnNetworkError(t *testing.T) {
 		t.Errorf("call 3: unexpected error format: %v", err)
 	}
 }
+
+func TestGetSecretsReturnsInvalidProxyErrorWithCache(t *testing.T) {
+	t.Setenv("KSM_HOSTNAME", "localhost")
+	defer ResetMockResponseQueue()
+
+	configJson := MockConfig{}.MakeJson(MockConfig{}.MakeConfig(nil, "", "", ""))
+	cfg := ksm.NewMemoryKeyValueStorage(configJson)
+	client := ksm.NewSecretsManager(&ksm.ClientOptions{Config: cfg}, Ctx)
+	cache := ksm.NewMemoryCache()
+	client.SetCache(cache)
+
+	response := NewMockResponse(nil, http.StatusOK, nil)
+	response.AddRecord("Cached Record", "login", "", nil, nil)
+	MockResponseQueue.AddMockResponse(response)
+
+	if records, err := client.GetSecrets(nil); err != nil || len(records) != 1 {
+		t.Fatalf("expected one record to populate the cache, got %d records and error %v", len(records), err)
+	}
+	if data, err := cache.GetCachedValue(); err != nil || len(data) == 0 {
+		t.Fatalf("expected a populated cache, got %d bytes and error %v", len(data), err)
+	}
+
+	client = ksm.NewSecretsManager(&ksm.ClientOptions{
+		Config:   cfg,
+		ProxyUrl: "http://user:sample-password@proxy.invalid/%zz",
+	})
+	client.SetCache(cache)
+
+	records, err := client.GetSecrets(nil)
+	if err == nil || !strings.Contains(err.Error(), "invalid proxy URL") {
+		t.Fatalf("expected an invalid proxy URL error, got %v", err)
+	}
+	if len(records) != 0 {
+		t.Errorf("expected no cached records, got %d", len(records))
+	}
+	if strings.Contains(err.Error(), "sample-password") {
+		t.Errorf("the error contains the proxy password")
+	}
+}

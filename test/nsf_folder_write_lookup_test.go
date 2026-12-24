@@ -234,7 +234,7 @@ func TestFolderWritesResolveGcmRoot(t *testing.T) {
 					if server.updates[0]["folderUid"] != f.rootUid {
 						t.Error("The update request must name the requested folder.")
 					}
-					assertOnlyNameChanged(t, decodeData(t, server.updates[0], key, true), lookupTestFolderName)
+					assertOnlyNameChanged(t, decodeData(t, server.updates[0], key, true), richFolderData, lookupTestFolderName)
 				})
 			}
 		}
